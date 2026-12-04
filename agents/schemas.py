@@ -39,6 +39,14 @@ class ParameterGathering(BaseModel):
         description="Dictionary of parameter names to values"
     )
     notes: str = Field(description="Brief explanation of inferred values", default="")
+    distance_unit: str = Field(
+        default="meters",
+        description=(
+            "Unit of the values you gave for 'distance' parameters: 'meters' "
+            "(convert km, miles, feet, ... to meters), or 'degrees' only when "
+            "the user gave the distance in degrees."
+        ),
+    )
     user_note: str = Field(
         default="",
         description=(

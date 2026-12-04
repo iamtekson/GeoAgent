@@ -430,7 +430,7 @@
              <property name="minimumSize">
               <size>
                <width>560</width>
-               <height>70</height>
+               <height>100</height>
               </size>
              </property>
              <property name="currentIndex">
@@ -648,6 +648,63 @@
                  <horstretch>0</horstretch>
                  <verstretch>0</verstretch>
                 </sizepolicy>
+               </property>
+              </widget>
+              <widget class="QToolButton" name="info_ollama_num_ctx">
+               <property name="geometry">
+                <rect>
+                 <x>0</x>
+                 <y>70</y>
+                 <width>18</width>
+                 <height>18</height>
+                </rect>
+               </property>
+               <property name="toolTip">
+                <string>How much text (in tokens) the model reads per request. Ollama's own default is only a few thousand tokens, which silently cuts off GeoAgent's longer prompts (layer columns, algorithm help). 16384 suits most requests; larger values need more memory (RAM or GPU). GeoAgent never asks for more than the model supports.</string>
+               </property>
+               <property name="text">
+                <string/>
+               </property>
+               <property name="autoRaise">
+                <bool>true</bool>
+               </property>
+              </widget>
+              <widget class="QLabel" name="label_ollama_num_ctx">
+               <property name="geometry">
+                <rect>
+                 <x>22</x>
+                 <y>70</y>
+                 <width>121</width>
+                 <height>20</height>
+                </rect>
+               </property>
+               <property name="text">
+                <string>Context Size:</string>
+               </property>
+              </widget>
+              <widget class="QSpinBox" name="ollama_num_ctx">
+               <property name="geometry">
+                <rect>
+                 <x>150</x>
+                 <y>70</y>
+                 <width>131</width>
+                 <height>20</height>
+                </rect>
+               </property>
+               <property name="suffix">
+                <string> tokens</string>
+               </property>
+               <property name="minimum">
+                <number>2048</number>
+               </property>
+               <property name="maximum">
+                <number>262144</number>
+               </property>
+               <property name="singleStep">
+                <number>2048</number>
+               </property>
+               <property name="value">
+                <number>16384</number>
                </property>
               </widget>
               <widget class="Line" name="line_2">

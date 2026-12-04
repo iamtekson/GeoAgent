@@ -6,7 +6,14 @@ import _bootstrap  # noqa: F401  (makes geo_agent importable)
 from fake_llm import FakeLLM
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from geo_agent.agents.graph import MAX_CONTEXT_MESSAGES, _trim_context, build_graph_app
+from geo_agent.agents.graph import (
+    MAX_CONTEXT_MESSAGES,
+    MAX_TOOL_ROUNDS,
+    STEP_LIMIT_NOTE,
+    STEP_LIMIT_REPLY,
+    _trim_context,
+    build_graph_app,
+)
 
 
 def tool_call(i):
@@ -57,6 +64,28 @@ class GeneralModeHistoryTest(unittest.TestCase):
         for _name, messages in llm.calls:
             first = next(m for m in messages if not isinstance(m, SystemMessage))
             self.assertIsInstance(first, HumanMessage)
+
+
+class StepLimitTest(unittest.TestCase):
+    def test_a_request_stops_calling_tools_after_the_limit(self):
+        # A model that would call tools forever
+        llm = FakeLLM({}, tool_calls=[tool_call(i) for i in range(MAX_TOOL_ROUNDS + 3)])
+        app = build_graph_app(llm)
+        config = {"configurable": {"thread_id": "step-limit"}, "recursion_limit": 100}
+        out = app.invoke({"messages": [SystemMessage("system"), HumanMessage("keep going")]}, config)
+
+        # MAX_TOOL_ROUNDS rounds of tools, then one call told to answer
+        self.assertEqual(llm.count("invoke"), MAX_TOOL_ROUNDS + 1)
+        self.assertIn(STEP_LIMIT_NOTE, llm.calls[-1][1][0].content)
+        self.assertNotIn(STEP_LIMIT_NOTE, llm.calls[-2][1][0].content)
+        # It still asked for tools: the request ends with a reply, no open calls
+        last = out["messages"][-1]
+        self.assertEqual(last.content, STEP_LIMIT_REPLY)
+        self.assertFalse(last.tool_calls)
+
+        # The next request starts a new count
+        app.invoke({"messages": [HumanMessage("thanks")]}, config)
+        self.assertNotIn(STEP_LIMIT_NOTE, llm.calls[MAX_TOOL_ROUNDS + 1][1][0].content)
 
 
 if __name__ == "__main__":

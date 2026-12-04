@@ -223,5 +223,92 @@ class ZoomToPlaceTest(unittest.TestCase):
         self.assertIsNone(self.iface.canvas.extent)
 
 
+class ProjectSafetyTest(unittest.TestCase):
+    """Nothing is deleted or closed without the user's Yes (dialog replaced)."""
+
+    def setUp(self):
+        self.previous = (canvas_refresh._global_main_runner, canvas_refresh.get_qgis_interface())
+        set_main_runner(MainThreadRunner())
+        self.iface = mock.MagicMock()
+        set_qgis_interface(self.iface)
+        self.folder = tempfile.mkdtemp(prefix="geoagent-test-project-")
+        _bootstrap.reset_project()
+
+    def tearDown(self):
+        set_main_runner(self.previous[0])
+        set_qgis_interface(self.previous[1])
+        QgsProject.instance().clear()
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def answer(self, yes):
+        return mock.patch.object(io_tools, "_confirm", return_value=yes)
+
+    def test_remove_layer_cancelled_says_so(self):
+        with self.answer(False):
+            reply = io_tools.remove_layer.invoke({"layer_name": "rivers"})
+        self.assertTrue(reply.startswith("**Cancelled:**"), reply)
+        self.assertTrue(QgsProject.instance().mapLayersByName("rivers"))
+        with self.answer(True):
+            reply = io_tools.remove_layer.invoke({"layer_name": "rivers"})
+        self.assertTrue(reply.startswith("**Success:**"), reply)
+        self.assertFalse(QgsProject.instance().mapLayersByName("rivers"))
+
+    def test_deleting_a_project_file_asks_first(self):
+        path = os.path.join(self.folder, "old.qgz")
+        with open(path, "w") as f:
+            f.write("x")
+        with self.answer(False) as confirm:
+            reply = io_tools.delete_existing_project.invoke({"path": path})
+        confirm.assert_called_once()
+        self.assertTrue(reply.startswith("**Cancelled:**"), reply)
+        self.assertTrue(os.path.exists(path))
+        with self.answer(True):
+            io_tools.delete_existing_project.invoke({"path": path})
+        self.assertFalse(os.path.exists(path))
+
+    def test_new_project_asks_before_losing_temporary_layers(self):
+        _bootstrap.memory_layer("Point?crs=EPSG:4326", "Buffered", [([], "POINT(1 1)")])
+        path = os.path.join(self.folder, "new.qgz")
+        with self.answer(False) as confirm:
+            reply = io_tools.create_new_qgis_project.invoke({"path": path})
+        self.assertIn("Buffered", confirm.call_args.args[1])  # the user is told what would be lost
+        self.assertTrue(reply.startswith("**Cancelled:**"), reply)
+        self.assertTrue(QgsProject.instance().mapLayersByName("Buffered"))
+        self.assertFalse(os.path.exists(path))
+        with self.answer(True):
+            reply = io_tools.create_new_qgis_project.invoke({"path": path})
+        self.assertTrue(reply.startswith("**Success:**"), reply)
+        self.assertEqual(QgsProject.instance().mapLayers(), {})
+
+    def test_bad_extension_fails_before_closing_anything(self):
+        with self.answer(True) as confirm:
+            reply = io_tools.create_new_qgis_project.invoke({"path": os.path.join(self.folder, "x.txt")})
+        self.assertTrue(reply.startswith("**Error:**"), reply)
+        confirm.assert_not_called()
+        self.assertTrue(QgsProject.instance().mapLayersByName("rivers"))
+
+    def test_loading_a_project_asks_when_work_would_be_lost(self):
+        saved = os.path.join(self.folder, "saved.qgz")
+        # (the demo layers live in the temp folder, which QGIS counts as
+        # temporary data, so start from an empty project)
+        QgsProject.instance().clear()
+        QgsProject.instance().write(saved)  # saved: nothing to lose
+        with self.answer(False) as confirm:
+            reply = io_tools.load_qgis_project.invoke({"path": saved})
+        confirm.assert_not_called()  # nothing unsaved: no question
+        self.assertTrue(reply.startswith("**Success:**"), reply)
+
+        _bootstrap.memory_layer("Point?crs=EPSG:4326", "scratch", [([], "POINT(1 1)")])
+        with self.answer(False) as confirm:
+            reply = io_tools.load_qgis_project.invoke({"path": saved})
+        confirm.assert_called_once()
+        self.assertTrue(reply.startswith("**Cancelled:**"), reply)
+        self.assertTrue(QgsProject.instance().mapLayersByName("scratch"))
+
+    def test_layer_list_shows_coordinate_system(self):
+        listing = io_tools.list_qgis_layers.invoke({})
+        self.assertIn("CRS: EPSG:32644, meters", listing)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -26,9 +26,61 @@ from ..utils.layer_columns import describe_column
 
 # logger for this module
 from ..logger.processing_logger import get_processing_logger
+from ..utils.cancellation import RunCancelled
 from ..utils.layer_loading import add_to_project, layers_from_source
+from ..utils.units import crs_summary
 
 _logger = get_processing_logger()
+
+
+@qgis_main_thread
+def _confirm(title: str, text: str) -> bool:
+    """Ask the user a Yes/No question (default No); True for Yes."""
+    iface = get_qgis_interface()
+    box = QMessageBox(iface.mainWindow() if iface else None)
+    box.setWindowTitle(title)
+    box.setText(text)
+    box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+    box.setDefaultButton(QMessageBox.StandardButton.No)
+    box.setIcon(QMessageBox.Icon.Warning)
+    return box.exec() == QMessageBox.StandardButton.Yes
+
+
+def _is_temporary(layer) -> bool:
+    """True if the layer's data lives only in this QGIS session (memory
+    layers, files in the temporary folder such as processing results)."""
+    is_temporary = getattr(layer, "isTemporary", None)
+    if is_temporary is not None:
+        return bool(is_temporary())
+    return layer.providerType() == "memory"  # QGIS before 3.18
+
+
+def _temporary_layers(project) -> list:
+    """Names of layers whose data lives only in this QGIS session."""
+    return [layer.name() for layer in project.mapLayers().values() if _is_temporary(layer)]
+
+
+def _may_close_project(project, action: str) -> bool:
+    """Before *action* closes the current project: ask if work would be lost.
+
+    Unsaved changes and temporary layers (results that were never saved to a
+    file) are lost when the project is cleared.
+    """
+    losses = []
+    if project.isDirty():
+        losses.append("unsaved changes to the current project")
+    temporary = _temporary_layers(project)
+    if temporary:
+        shown = ", ".join(temporary[:5]) + (f" and {len(temporary) - 5} more" if len(temporary) > 5 else "")
+        losses.append(f"{len(temporary)} temporary layer(s) that were never saved to a file ({shown})")
+    if not losses:
+        return True
+    return _confirm(
+        "Close the current project?",
+        f"{action} closes the current project. You would lose:\n- "
+        + "\n- ".join(losses)
+        + "\n\nContinue anyway?",
+    )
 
 
 @tool
@@ -36,36 +88,57 @@ def add_layer_to_qgis(
     path_or_url: str,
     layer_name: Optional[str] = None,
     include_subfolders: bool = False,
+    service: str = "",
+    service_layer: str = "",
 ) -> str:
     """
-    Add the layers of a file, folder or URL to QGIS. QGIS detects the format
-    (vector, raster, mesh, point cloud). Every layer of a multi-layer file
-    such as a GeoPackage is added, or just one with '|layername=<table>'. For
-    a folder, every layer QGIS's Browser shows in it is added.
+    Add layers to QGIS from a file, folder, URL, tile basemap or web service.
+    - Files, folders, URLs: QGIS detects the format (vector, raster, mesh,
+      point cloud). Every layer of a multi-layer file such as a GeoPackage is
+      added, or just one with '|layername=<table>'. For a folder, every layer
+      QGIS's Browser shows in it.
+    - Basemaps: an XYZ tile URL with {z}/{x}/{y}, or the name of a tile
+      connection saved in QGIS (e.g. 'OpenStreetMap'); added below the other
+      layers.
+    - Web services: set service to 'WMS', 'WMTS', 'WFS' or 'OGC API
+      Features' and give the service URL. Without service_layer, the
+      service's layers are listed so you can pick one.
 
     Args:
-        path_or_url: File, folder or URL (e.g., '/path/to/file.shp', '/data/project_files',
-            'https://example.com/data.geojson')
-        layer_name: Optional name for the layer (when the source holds one layer).
+        path_or_url: File, folder, URL, tile URL or saved tile connection name.
+        layer_name: Optional name for the new layer (when one layer is added).
         include_subfolders: For a folder, also add the layers in its subfolders.
-
-    Returns:
-        Success message with the added layers or error message.
+        service: For a web service: 'WMS', 'WMTS', 'WFS' or 'OGC API Features'.
+        service_layer: The service's layer to add, as listed.
 
     Examples:
         - add_layer_to_qgis('/data/cities.shp')
-        - add_layer_to_qgis('/data/shapefiles')
-        - add_layer_to_qgis('https://example.com/data.geojson', 'Cities')
+        - add_layer_to_qgis('/data/shapefiles', include_subfolders=True)
         - add_layer_to_qgis('/data/city.gpkg|layername=roads')
+        - add_layer_to_qgis('OpenStreetMap')
+        - add_layer_to_qgis('https://demo.pygeoapi.io/master', service='OGC API Features', service_layer='lakes')
     """
-    _logger.info(f"Adding layer to QGIS: {path_or_url}")
+    _logger.info(f"Adding layer to QGIS: {path_or_url} {service} {service_layer}".strip())
     try:
+        from .web_data import add_service_layer, add_tiles, xyz_connections
+
+        if service:
+            return add_service_layer(path_or_url, service, service_layer, layer_name)
+        tiles = add_tiles(path_or_url, layer_name)
+        if tiles is not None:
+            return tiles
+
         # Reading/downloading runs here, off the QGIS main thread, so QGIS
         # stays responsive; only adding the finished layers runs on it
         layers = layers_from_source(path_or_url, include_subfolders)
         if not layers:
             _logger.error(f"Failed to load a layer from '{path_or_url}'")
-            return f"**Error:** Failed to load layer **{path_or_url}**. QGIS found no layer it could read there."
+            saved = ", ".join(xyz_connections())
+            hint = f" Saved tile basemaps: {saved}." if saved else ""
+            return (
+                f"**Error:** Failed to load layer **{path_or_url}**. "
+                f"QGIS found no layer it could read there.{hint}"
+            )
 
         if layer_name and len(layers) == 1:
             layers[0].setName(layer_name)
@@ -85,6 +158,8 @@ def add_layer_to_qgis(
         shown = ", ".join(added[:20]) + (f", and {len(added) - 20} more" if len(added) > 20 else "")
         return f"**Success:** Added {len(added)} layer(s) to QGIS: {shown}."
 
+    except RunCancelled:
+        raise
     except Exception as e:
         _logger.error(f"Error adding layer: {str(e)}", exc_info=True)
         return f"**Error:** adding layer: {str(e)}"
@@ -153,6 +228,7 @@ def list_qgis_layers(include_invisible: bool = True) -> str:
             layer_info.append(f"   Type: {layer_type}")
             layer_info.append(f"   Status: {visibility}")
             layer_info.append(f"   {extra_info}")
+            layer_info.append(f"   CRS: {crs_summary(layer.crs())}")
             layer_info.append(f"   Source: {layer.source()}")
 
         _logger.info(f"Listed {len(layers)} layer(s) from project")
@@ -215,6 +291,17 @@ def _geocode(place: str) -> list:
     return [r for r in QgsNominatimGeocoder().geocodeString(place, context) if r.isValid()]
 
 
+def _lonlat(result):
+    """(longitude, latitude) of a geocoder result, in WGS 84."""
+    from qgis.core import QgsCoordinateReferenceSystem
+
+    point = result.geometry().centroid().asPoint()
+    wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+    if result.crs() != wgs84:
+        point = QgsCoordinateTransform(result.crs(), wgs84, QgsProject.instance()).transform(point)
+    return point.x(), point.y()
+
+
 @qgis_main_thread
 def _zoom_canvas_to(result) -> str:
     """Zoom the map canvas to a geocoder result; '' or an error message."""
@@ -238,7 +325,8 @@ def zoom_to_place(place: str) -> str:
     """
     Zoom the map to a place by its name (country, city, address, landmark),
     found with QGIS's OpenStreetMap (Nominatim) geocoder; needs internet.
-    No layer is needed or added.
+    No layer is needed or added. The reply gives the place's longitude and
+    latitude.
 
     Args:
         place: Place name, ideally with its region or country, e.g. 'Kathmandu, Nepal'.
@@ -256,7 +344,11 @@ def zoom_to_place(place: str) -> str:
         error = _zoom_canvas_to(results[0])
         if error:
             return error
-        reply = f"**Success:** Zoomed to **{results[0].identifier()}**."
+        lon, lat = _lonlat(results[0])
+        reply = (
+            f"**Success:** Zoomed to **{results[0].identifier()}** "
+            f"(longitude {lon:.5f}, latitude {lat:.5f})."
+        )
         others = [r.identifier() for r in results[1:4]]
         if others:
             reply += " Other places with that name: " + "; ".join(others)
@@ -369,23 +461,17 @@ def remove_layer(layer_name: str) -> str:
 
         layer_id = layer.id()
 
-        msg_box = QMessageBox(iface.mainWindow())
-        msg_box.setWindowTitle("Remove Layer")
-        msg_box.setText(
-            f"Do you really want to remove the layer '{matched_name}' from the project?"
-        )
-        msg_box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        msg_box.setDefaultButton(QMessageBox.StandardButton.No)
-        msg_box.setIcon(QMessageBox.Icon.Warning)
+        if not _confirm(
+            "Remove Layer",
+            f"Do you really want to remove the layer '{matched_name}' from the project?",
+        ):
+            _logger.info(f"Removing layer '{matched_name}' cancelled by the user")
+            return f"**Cancelled:** The user chose to keep the layer **{matched_name}**."
 
-        # get user response
-        response = msg_box.exec()
-
-        if response == QMessageBox.StandardButton.Yes:
-            project.removeMapLayer(layer_id)
-            iface.mapCanvas().refresh()
-            _logger.info(f"Successfully removed layer '{matched_name}' from project")
-            return f"**Success:** Layer **{matched_name}** has been removed from the project."
+        project.removeMapLayer(layer_id)
+        iface.mapCanvas().refresh()
+        _logger.info(f"Successfully removed layer '{matched_name}' from project")
+        return f"**Success:** Layer **{matched_name}** has been removed from the project."
 
     except Exception as e:
         _logger.error(f"Error removing layer: {str(e)}", exc_info=True)
@@ -413,6 +499,17 @@ def create_new_qgis_project(path: str, project_name: Optional[str] = None) -> st
     try:
         project = QgsProject.instance()
 
+        # validate file extensions (before anything is closed)
+        valid_extensions = [".qgs", ".qgz"]
+        file_ext = os.path.splitext(path.lower())[1]
+
+        if file_ext not in valid_extensions:
+            _logger.error(f"Invalid file extension: {file_ext}")
+            return f"**Error:** Invalid file extension **{file_ext}**. Use '.qgs' or '.qgz' for QGIS project files."
+
+        if not _may_close_project(project, "Creating a new project"):
+            return "**Cancelled:** The user chose to keep the current project open; no new project was created."
+
         # clear current project
         project.clear()
 
@@ -421,13 +518,6 @@ def create_new_qgis_project(path: str, project_name: Optional[str] = None) -> st
             project.setTitle(project_name)
         else:
             project.setTitle(os.path.splitext(os.path.basename(path))[0])
-        # validate file extensions
-        valid_extensions = [".qgs", ".qgz"]
-        file_ext = os.path.splitext(path.lower())[1]
-
-        if file_ext not in valid_extensions:
-            _logger.error(f"Invalid file extension: {file_ext}")
-            return f"**Error:** Invalid file extension **{file_ext}**. Use '.qgs' or '.qgz' for QGIS project files."
 
         # create directory if needed
         project_dir = os.path.dirname(path)
@@ -494,12 +584,109 @@ def save_qgis_project(path: Optional[str] = None) -> str:
         success = project.write(path)
 
         if success:
-            return f"**Success:** Project saved to **{path}**"
+            reply = f"**Success:** Project saved to **{path}**"
+            temporary = _temporary_layers(project)
+            if temporary:
+                reply += (
+                    f"\nNote: {len(temporary)} layer(s) hold temporary data that the project file "
+                    f"doesn't keep: {', '.join(temporary[:10])}. Save them with save_layer to keep them."
+                )
+            return reply
         else:
             return f"**Error:** Failed to save project to **{path}**. Check file permissions and path validity."
 
     except Exception as e:
         return f"**Error:** saving project: {str(e)}"
+
+
+@qgis_main_thread
+def _layer_to_save(layer_name: str):
+    """(layer id, name, kind, temporary, error) of the layer to save."""
+    project = QgsProject.instance()
+    layer, matched = find_layer(project, layer_name)
+    if not layer:
+        available = ", ".join(lyr.name() for lyr in project.mapLayers().values())
+        return None, None, None, False, f"**Error:** Layer **{layer_name}** not found. Available layers: {available}"
+    if isinstance(layer, QgsVectorLayer):
+        kind = "vector"
+    elif isinstance(layer, QgsRasterLayer) and layer.providerType() == "gdal":
+        kind = "raster"
+    else:
+        return None, None, None, False, (
+            f"**Error:** **{matched}** is a {layer.providerType()} layer (for example a web map "
+            "service), which can't be saved as a file."
+        )
+    return layer.id(), matched, kind, _is_temporary(layer), ""
+
+
+@qgis_main_thread
+def _switch_to_file(layer_id: str, source: str, provider: str) -> None:
+    """Make a temporary layer read from its saved file (style and place kept)."""
+    from qgis.core import QgsDataProvider
+
+    layer = QgsProject.instance().mapLayer(layer_id)
+    if layer is None:
+        return
+    options = QgsDataProvider.ProviderOptions()
+    options.transformContext = QgsProject.instance().transformContext()
+    layer.setDataSource(source, layer.name(), provider, options)
+
+
+@tool
+def save_layer(layer_name: str, path: str) -> str:
+    """
+    Save a layer to a file, so it is kept after QGIS closes. The format
+    comes from the extension: .gpkg, .shp, .geojson, .fgb, .csv, .kml, ...
+    for vector layers, .tif for rasters. A temporary layer (such as a
+    processing result) then reads from the saved file, keeping its style and
+    place in the layer list. Asks the user before replacing an existing file.
+
+    Args:
+        layer_name: Layer to save.
+        path: File to write, e.g. 'C:/data/buffers.gpkg'.
+
+    Examples:
+        - save_layer('Buffered', 'C:/results/river_buffers.gpkg')
+        - save_layer('Result - slope', 'C:/results/slope.tif')
+    """
+    _logger.info(f"Saving layer '{layer_name}' to {path}")
+    try:
+        layer_id, name, kind, temporary, error = _layer_to_save(layer_name)
+        if error:
+            return error
+        path = os.path.abspath(os.path.expanduser(path))
+        if not os.path.splitext(path)[1]:
+            return "**Error:** Give the file an extension, which sets its format (e.g. .gpkg or .tif)."
+        if os.path.exists(path) and not _confirm(
+            "Replace File", f"The file already exists:\n\n{path}\n\nReplace it with the layer '{name}'?"
+        ):
+            return f"**Cancelled:** The user chose not to replace **{path}**."
+        folder = os.path.dirname(path)
+        if folder and not os.path.isdir(folder):
+            os.makedirs(folder)
+
+        from .geoprocessing import run_algorithm
+
+        if kind == "vector":
+            result = run_algorithm("native:savefeatures", {"INPUT": layer_id, "OUTPUT": path})
+            source, provider = str(result.get("OUTPUT") or path), "ogr"
+        else:
+            result = run_algorithm("gdal:translate", {"INPUT": layer_id, "OUTPUT": path})
+            source, provider = str(result.get("OUTPUT") or path), "gdal"
+
+        if not layers_from_source(source):
+            return f"**Error:** Saving **{name}** to **{path}** didn't produce a readable file."
+        reply = f"**Success:** Saved **{name}** to **{path}**."
+        if temporary:
+            _switch_to_file(layer_id, source, provider)
+            reply += " The layer in your project now reads from this file, so it is kept after QGIS closes."
+        _logger.info(f"Saved '{name}' to {path}")
+        return reply
+    except RunCancelled:
+        raise
+    except Exception as e:
+        _logger.error(f"Error saving layer: {str(e)}", exc_info=True)
+        return f"**Error:** saving layer: {str(e)}"
 
 
 @tool
@@ -532,6 +719,8 @@ def load_qgis_project(path: str) -> str:
             return f"**Error:** Invalid file extension '{file_ext}'. Expected '.qgs' or '.qgz' file."
 
         project = QgsProject.instance()
+        if not _may_close_project(project, f"Loading '{os.path.basename(path)}'"):
+            return "**Cancelled:** The user chose to keep the current project open; nothing was loaded."
         project.clear()
         success = project.read(path)
         if not success:
@@ -549,7 +738,8 @@ def load_qgis_project(path: str) -> str:
 @qgis_main_thread
 def delete_existing_project(path: str) -> str:
     """
-    Delete an existing QGIS project file from disk.
+    Delete an existing QGIS project file from disk. The user is asked to
+    confirm first.
 
     Args:
         path: File path to the QGIS project file to delete (e.g., '/path/to/project.qgs' or '/path/to/project.qgz')
@@ -575,6 +765,14 @@ def delete_existing_project(path: str) -> str:
             _logger.error(f"Invalid project file extension: {file_ext}")
             return f"**Error:** Invalid file extension '{file_ext}'. Expected '.qgs' or '.qgz' file."
 
+        if not _confirm(
+            "Delete Project File",
+            f"Do you really want to permanently delete the project file?\n\n{path}\n\n"
+            "This can't be undone.",
+        ):
+            _logger.info(f"Deleting project file '{path}' cancelled by the user")
+            return f"**Cancelled:** The user chose to keep the project file **{path}**."
+
         os.remove(path)
         _logger.info(f"Successfully deleted project file: {path}")
         return f"**Success:** Project file '{path}' has been deleted."
@@ -593,6 +791,7 @@ __all__ = [
     "remove_layer",
     "create_new_qgis_project",
     "save_qgis_project",
+    "save_layer",
     "load_qgis_project",
     "delete_existing_project",
 ]

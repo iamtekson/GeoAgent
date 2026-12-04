@@ -74,26 +74,33 @@ def layers_from_source(source: str, include_subfolders: bool = False) -> List:
     return []
 
 
-def add_to_project(layers: List) -> None:
+def add_to_project(layers: List, at_bottom: bool = False) -> None:
     """Add layers to the project on the QGIS main thread, from any thread.
 
     Loading (downloads, big files, processing) can then run in the background
     without freezing QGIS. Layers belong to the thread that created them, and
     Qt only lets that thread hand them over, so they are moved to the main
     thread here before it adds them.
+
+    *at_bottom* puts them at the bottom of the layer list (drawn below the
+    other layers), as for a basemap.
     """
     main_thread = QCoreApplication.instance().thread()
     for layer in layers:
         if layer.thread() != main_thread:
             layer.moveToThread(main_thread)
-    _add_on_main_thread(layers)
+    _add_on_main_thread(layers, at_bottom)
 
 
 @qgis_main_thread
-def _add_on_main_thread(layers: List) -> None:
+def _add_on_main_thread(layers: List, at_bottom: bool = False) -> None:
     project = QgsProject.instance()
     for layer in layers:
-        project.addMapLayer(layer)
+        if at_bottom:
+            project.addMapLayer(layer, False)
+            project.layerTreeRoot().addLayer(layer)  # appended = bottom
+        else:
+            project.addMapLayer(layer)
 
 
 __all__ = ["add_to_project", "layers_from_source"]

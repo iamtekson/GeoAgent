@@ -39,6 +39,8 @@ from .geoprocessing_flow import (
     _map_view_section,
 )
 from ..logger.processing_logger import get_processing_logger
+from ..utils.cancellation import RunCancelled
+from ..utils.layer_facts import describe_result
 
 _logger = get_processing_logger()
 
@@ -139,6 +141,26 @@ def _selections() -> Dict[str, frozenset]:
         return {}
 
 
+def _flat_values(value: Any) -> List[Any]:
+    """Every plain value inside a (JSON-safe) parameter dict or list."""
+    if isinstance(value, dict):
+        return [v for item in value.values() for v in _flat_values(item)]
+    if isinstance(value, list):
+        return [v for item in value for v in _flat_values(item)]
+    return [value]
+
+
+def _describe(layer_id: str) -> str:
+    """Facts about a result layer for the summary ('' if unavailable)."""
+    try:
+        return describe_result(layer_id)
+    except RunCancelled:
+        raise
+    except Exception as e:
+        _logger.warning(f"Could not describe result {layer_id}: {e}")
+        return ""
+
+
 def _has_dependents(state: WorkflowState, task_id: Any) -> bool:
     return any(
         task_id in (t.get("dependencies") or []) for t in state.get("task_queue") or []
@@ -167,7 +189,13 @@ def build_workflow_graph(llm) -> Any:
             ).invoke(
                 [
                     SystemMessage(content=TASK_DECOMPOSITION_PROMPT),
-                    HumanMessage(content=f"User query: {user_query}"),
+                    HumanMessage(
+                        content=(
+                            f"User query: {user_query}\n\n"
+                            f"Available layers:\n{_available_layers_text()}\n\n"
+                            f"{_map_view_section()}"
+                        ).strip()
+                    ),
                 ]
             )
             tasks = [t.model_dump() for t in decomposition.tasks]
@@ -176,6 +204,8 @@ def build_workflow_graph(llm) -> Any:
             _logger.info(f"WORKFLOW decompose -> {len(tasks)} task(s)")
             for t in tasks:
                 _logger.debug(f"  Task {t['task_id']}: {t['operation']}")
+        except RunCancelled:
+            raise
         except Exception as e:
             _logger.warning(f"WORKFLOW decompose failed ({e}); single-task fallback")
             tasks = [_single_task(user_query)]
@@ -189,6 +219,7 @@ def build_workflow_graph(llm) -> Any:
             "available_output_ids": {},
             "error_message": None,
             "error_analysis": None,
+            "reprojected": {},
         }
 
     def prepare_task_node(state: WorkflowState) -> WorkflowState:
@@ -222,6 +253,8 @@ def build_workflow_graph(llm) -> Any:
                 f"WORKFLOW route task {task.get('task_id')}: "
                 f"geoprocessing={is_processing} ({decision.reason})"
             )
+        except RunCancelled:
+            raise
         except Exception as e:
             # Fall back on what decomposition said: it only gives an
             # algorithm hint or search keywords for geoprocessing tasks
@@ -249,6 +282,7 @@ def build_workflow_graph(llm) -> Any:
                 "retry_count": 0,
                 "excluded_algorithms": [],
                 "success": False,
+                "reprojected": dict(state.get("reprojected") or {}),
             },
             config={"recursion_limit": 50},
         )
@@ -257,6 +291,7 @@ def build_workflow_graph(llm) -> Any:
         output_layers = outcome.get("output_layers") or []
         output_ids = outcome.get("output_layer_ids") or []
         error = outcome.get("error_message")
+        reprojected = dict(outcome.get("reprojected") or state.get("reprojected") or {})
 
         # An empty result (e.g. a filter that matched nothing) would make
         # every later step run on nothing: stop here and say so instead
@@ -280,15 +315,28 @@ def build_workflow_graph(llm) -> Any:
         if outcome.get("clarification"):
             task_results[task_id]["clarification"] = outcome["clarification"]
 
-        delta: WorkflowState = {"task_results": task_results}
+        delta: WorkflowState = {"task_results": task_results, "reprojected": reprojected}
 
         if success:
-            # The executed step, for export as a QGIS model
+            parameters = _json_safe(outcome.get("parameters") or {})
+            # The executed step, for export as a QGIS model, after the
+            # reprojections it used (for distances in meters)
+            used = set(_flat_values(parameters))
+            task_results[task_id]["pre_steps"] = [
+                step
+                for step in outcome.get("pre_steps") or []
+                if set(step.get("outputs", {}).values()) & used
+            ]
             task_results[task_id]["step"] = {
                 "algorithm": outcome.get("selected_algorithm"),
-                "parameters": _json_safe(outcome.get("parameters") or {}),
+                "parameters": parameters,
                 "outputs": dict(outcome.get("outputs") or {}),
             }
+            # What the results hold, so the summary can give numbers
+            task_results[task_id]["values"] = _json_safe(outcome.get("values") or {})
+            task_results[task_id]["facts"] = [
+                fact for fact in (_describe(i) for i in output_ids) if fact
+            ]
             delta.update(_register_outputs(state, task_id, output_layers, output_ids))
             delta["error_message"] = None
         else:
@@ -351,6 +399,8 @@ def build_workflow_graph(llm) -> Any:
                         else:
                             result = tool_inst.invoke(call["args"])
                             content = result if isinstance(result, str) else str(result)
+                    except RunCancelled:
+                        raise
                     except Exception as e:
                         content = f"Error executing tool '{call['name']}': {e}"
                     convo.append(ToolMessage(content=content, tool_call_id=call["id"]))
@@ -410,6 +460,8 @@ def build_workflow_graph(llm) -> Any:
                 )
             return delta
 
+        except RunCancelled:
+            raise
         except Exception as e:
             _logger.error(f"WORKFLOW llm task {task_id} failed: {e}", exc_info=True)
             task_results = dict(state.get("task_results") or {})
@@ -460,6 +512,11 @@ def build_workflow_graph(llm) -> Any:
             elif r.get("summary"):
                 detail = f" -> {r['summary'][:200]}"
             lines.append(f"[{mark}] Task {task_id}: {r.get('operation', '')}{detail}")
+            if r.get("values"):
+                shown = ", ".join(f"{k}={v}" for k, v in r["values"].items())
+                lines.append(f"    Values: {shown[:800]}")
+            for fact in r.get("facts") or []:
+                lines.append(f"    Result: {fact[:1200]}")
             for note in r.get("notes") or []:
                 lines.append(f"    Note: {note}")
                 notes.append(note)
@@ -482,6 +539,8 @@ def build_workflow_graph(llm) -> Any:
                 [SystemMessage(content=SUMMARY_SYSTEM_PROMPT), HumanMessage(content=context)]
             )
             summary = response.content if hasattr(response, "content") else str(response)
+        except RunCancelled:
+            raise
         except Exception as e:
             _logger.error(f"WORKFLOW summary failed: {e}")
             done = sum(1 for r in results.values() if r.get("success"))

@@ -37,6 +37,7 @@ from .dialogs.geo_agent_dialog import GeoAgentDialog
 
 # Import agent and LLM components
 from .config.settings import (
+    DEFAULT_OLLAMA_NUM_CTX,
     SUPPORTED_MODELS,
     DEBUG_MODE,
     QGIS_MESSAGE_DURATION,
@@ -50,6 +51,7 @@ from .utils.canvas_refresh import (
     set_qgis_interface,
     MainThreadRunner
 )
+from .utils import cancellation
 from .utils.markdown_converter import markdown_to_html
 from .utils.dependencies import get_missing_packages, DependencyInstallWorker
 from typing import Dict, Optional, Tuple
@@ -407,6 +409,10 @@ class GeoAgent:
 
     def unload(self):
         """Removes the plugin menu item and icon from QGIS GUI."""
+        # A request still running stops at its next step (no wait: it may
+        # need the main thread, which is busy here)
+        if self._worker_thread is not None:
+            cancellation.request_stop()
         for action in self.actions:
             self.iface.removePluginMenu(self.tr("&GeoAgent"), action)
             self.iface.removeToolBarIcon(action)
@@ -528,7 +534,14 @@ class GeoAgent:
         msgBox.exec()
 
     def send_message(self):
-        """Send a message and get a response from the LLM."""
+        """Send a message and get a response from the LLM.
+
+        While a request runs, the Send button is a Stop button.
+        """
+        if self._worker_thread is not None:
+            self.stop_request()
+            return
+
         # Validate input
         question = self.dlg.question.text().strip()
         if not question:
@@ -586,20 +599,24 @@ class GeoAgent:
                 msgs = [HumanMessage(content=question)]
             _, invoke_app_async = self._get_agents()
 
-            # Input is already disabled (top of this method); show progress
-            self.dlg.send_chat.setText("Processing...")
-
             # Remember which conversation/mode this run belongs to, so its
             # executed steps can be read back for model export afterwards
             self._run_thread_id = self.thread_id
             self._run_mode = current_mode
 
             # Create and start worker thread for non-blocking inference
+            cancellation.reset()
             self._worker_thread = LLMWorker(self.app, self.thread_id, msgs, invoke_app_async)
             self._worker_thread.result_ready.connect(self._on_invoke_result)
             self._worker_thread.error.connect(self._on_invoke_error)
+            self._worker_thread.cancelled.connect(self._on_invoke_cancelled)
             self._worker_thread.finished.connect(self._on_invoke_finished)
             self._worker_thread.start()
+
+            # The question box stays disabled; Send becomes Stop
+            self.dlg.send_chat.setText("Stop")
+            self.dlg.send_chat.setToolTip("Stop this request")
+            self.dlg.send_chat.setEnabled(True)
 
         except Exception as e:
             error_msg = f"Error: {str(e)}"
@@ -693,11 +710,33 @@ class GeoAgent:
         self.dlg.send_chat.setText("Send")
         self.dlg.question.setEnabled(True)
 
+    def stop_request(self) -> None:
+        """Stop the running request (the Stop button).
+
+        A running algorithm is cancelled at once; otherwise the request stops
+        before its next step, once the LLM call in progress returns.
+        """
+        if self._worker_thread is None:
+            return
+        _chat_logger.info("Stop requested by the user")
+        cancellation.request_stop()
+        self.dlg.send_chat.setText("Stopping...")
+        self.dlg.send_chat.setEnabled(False)
+
+    def _on_invoke_cancelled(self) -> None:
+        """The request stopped after the user pressed Stop."""
+        _chat_logger.info("Request stopped by the user")
+        self._display_ai_response(
+            "*Stopped.* Steps that had already finished keep their results in your project."
+        )
+        self._scroll_to_bottom()
+
     def _on_invoke_finished(self):
         """Callback when worker thread finishes (success or error)."""
         # Re-enable buttons
         self.dlg.send_chat.setEnabled(True)
         self.dlg.send_chat.setText("Send")
+        self.dlg.send_chat.setToolTip("")
         self.dlg.question.setEnabled(True)
         # Clean up thread reference
         if self._worker_thread:
@@ -734,7 +773,12 @@ class GeoAgent:
             text("custom_apikey"),
             text("ollama_base_url"),
             text("ollama_model_name"),
+            self._ollama_num_ctx(),
         )
+
+    def _ollama_num_ctx(self) -> int:
+        widget = getattr(self.dlg, "ollama_num_ctx", None)
+        return widget.value() if widget is not None else DEFAULT_OLLAMA_NUM_CTX
 
     def _initialize_agent(
         self,
@@ -752,7 +796,12 @@ class GeoAgent:
             mode: Either 'general' or 'processing'
         """
         try:
-            from .llm.client import create_llm, ollama_model_exists, ollama_pull_model
+            from .llm.client import (
+                create_llm,
+                ollama_context_length,
+                ollama_model_exists,
+                ollama_pull_model,
+            )
         except Exception as e:
             self._log_error("_initialize_agent", e)
             raise RuntimeError(
@@ -853,6 +902,16 @@ class GeoAgent:
                         raise RuntimeError(
                             f"Model '{model_str}' not installed. To install manually, run: ollama pull {model_str}"
                         )
+
+                # Context window: the setting, but never more than the model supports
+                num_ctx = self._ollama_num_ctx()
+                model_max = ollama_context_length(base_url, model_str)
+                if model_max and num_ctx > model_max:
+                    _chat_logger.info(
+                        f"Context size {num_ctx:,} is more than {model_str} supports; using {model_max:,}"
+                    )
+                    num_ctx = model_max
+                client_kwargs["num_ctx"] = num_ctx
 
             # Create LLM and compile LangGraph app
             self.llm = create_llm(provider, api_key=api_key, **client_kwargs)

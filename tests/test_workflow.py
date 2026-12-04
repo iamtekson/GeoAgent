@@ -434,10 +434,52 @@ class LayerListingTest(unittest.TestCase):
             QgsAnnotationLayer("notes", QgsAnnotationLayer.LayerOptions(project.transformContext()))
         )
         listing = _available_layers_text().splitlines()
-        self.assertIn("- rivers (vector, Line)", listing)
-        self.assertIn("- DEM (raster)", listing)
-        self.assertIn("- table (vector, No geometry)", listing)
-        self.assertIn("- notes (QgsAnnotationLayer)", listing)
+        # With the coordinate system and its units, so distances can be judged
+        self.assertIn("- rivers (vector, Line, EPSG:32644, meters)", listing)
+        self.assertIn("- DEM (raster, EPSG:32644, meters)", listing)
+        self.assertIn("- table (table, no geometry)", listing)
+        self.assertIn("- notes (QgsAnnotationLayer, no coordinate system)", listing)
+
+
+class ContextAndNumbersTest(unittest.TestCase):
+    def setUp(self):
+        self.previous_runner = canvas_refresh._global_main_runner
+        set_main_runner(MainThreadRunner())
+        _bootstrap.reset_project()
+
+    def tearDown(self):
+        set_main_runner(self.previous_runner)
+
+    def test_decomposition_sees_layers_and_map_view(self):
+        llm = FakeLLM({"TaskDecomposition": [decomposition(task(1, "List the layers", geo=False))]})
+        view = "Current map view: EPSG:32644, scale 1:50,000."
+        with mock.patch.object(workflow_module, "_map_view_section", return_value=view + "\n\n"):
+            run(llm, "buffer the rivers")
+        prompt = llm.prompts("TaskDecomposition")[0]
+        self.assertIn("User query: buffer the rivers", prompt)
+        self.assertIn("- rivers (vector, Line, EPSG:32644, meters)", prompt)
+        self.assertIn(view, prompt)
+
+    def test_summary_gets_the_numbers(self):
+        llm = FakeLLM({
+            "TaskDecomposition": [decomposition(
+                task(1, "Statistics of the DEM", "raster statistics", ["statistics"], geo=True),
+                task(2, "Buffer rivers by 100 m", "buffer", ["buffer"], geo=True),
+            )],
+            "AlgorithmSelection": [selection("native:rasterlayerstatistics"), selection("native:buffer")],
+            "ParameterGathering": [
+                dict(parameters={"INPUT": "DEM", "BAND": 1}),
+                params(INPUT="rivers", DISTANCE=100),
+            ],
+        })
+        out = run(llm)
+        stats = out["task_results"][1]
+        self.assertTrue(stats["success"], stats)
+        self.assertIn("MEAN", stats["values"])
+        summary_context = llm.prompts("invoke")[-1]
+        self.assertIn(f"MEAN={stats['values']['MEAN']}", summary_context)
+        rivers = QgsProject.instance().mapLayersByName("rivers")[0]
+        self.assertIn(f"{rivers.featureCount()} feature(s)", summary_context)
 
 
 class CheckpointTest(unittest.TestCase):

@@ -24,6 +24,7 @@ Small local models handle General mode well. Processing mode involves several st
    ```
 
 3. In GeoAgent's Settings tab, select **Ollama**. Keep the base URL `http://localhost:11434` unless your server runs elsewhere, and enter the model name.
+4. Keep **Context Size** at 16,384 tokens or more. Ollama's own default is a few thousand tokens, which silently cuts off GeoAgent's longer prompts (algorithm help, layer columns). Lower it only if the model runs out of memory.
 
 If the model isn't installed yet, GeoAgent offers to download it for you when you send your first message.
 

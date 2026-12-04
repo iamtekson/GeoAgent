@@ -18,6 +18,7 @@ from langchain_core.messages import (
 )
 
 from ..tools import TOOLS
+from ..utils.cancellation import RunCancelled
 from ..utils.map_view import describe_map_view
 from .states import AgentState
 from .workflow import build_workflow_graph
@@ -25,6 +26,40 @@ from .workflow import build_workflow_graph
 # Cap on the conversation window sent to the LLM in general mode, to keep
 # token usage bounded on long chats. System messages are always kept.
 MAX_CONTEXT_MESSAGES = 20
+
+# Rounds of tool calls one request may make in general mode. Every LLM call
+# resends the conversation and all tool descriptions, so a model that keeps
+# trying costs a lot; after this many rounds it must answer with what it has.
+MAX_TOOL_ROUNDS = 6
+STEP_LIMIT_NOTE = (
+    "You have used all the tool steps allowed for one request. Don't call "
+    "any more tools: answer now with what the tool results so far show, say "
+    "what is still missing, and suggest a narrower next request if needed."
+)
+STEP_LIMIT_REPLY = (
+    f"I stopped after {MAX_TOOL_ROUNDS} rounds of tool use without finishing. "
+    "Try a narrower request, or ask me to continue."
+)
+
+
+def _tool_rounds(messages: Sequence[BaseMessage]) -> int:
+    """Rounds of tool calls since the user's latest message."""
+    rounds = 0
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            break
+        if isinstance(message, AIMessage) and getattr(message, "tool_calls", None):
+            rounds += 1
+    return rounds
+
+
+def _with_system_note(messages: List[BaseMessage], note: str) -> List[BaseMessage]:
+    """Add *note* to the system message of this call only (providers reject
+    system messages in the middle of a conversation)."""
+    first = messages[0] if messages else None
+    if isinstance(first, SystemMessage) and isinstance(first.content, str):
+        return [SystemMessage(content=f"{first.content}\n\n{note}")] + list(messages[1:])
+    return [SystemMessage(content=note)] + list(messages)
 
 
 def _trim_context(messages: Sequence[BaseMessage]) -> List[BaseMessage]:
@@ -49,6 +84,29 @@ def _trim_context(messages: Sequence[BaseMessage]) -> List[BaseMessage]:
     return system + rest[start:]
 
 
+def _answer_open_tool_calls(messages: Sequence[BaseMessage]) -> List[BaseMessage]:
+    """Give every tool call a result, so the history stays valid.
+
+    A request stopped between the model's tool calls and running them leaves
+    calls without results in the conversation, which providers reject on the
+    next message. Each one gets a result saying it didn't run.
+    """
+    answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+    fixed: List[BaseMessage] = []
+    for message in messages:
+        fixed.append(message)
+        if isinstance(message, AIMessage):
+            for call in getattr(message, "tool_calls", None) or []:
+                if call.get("id") and call["id"] not in answered:
+                    fixed.append(
+                        ToolMessage(
+                            content="Not run: the user stopped the request.",
+                            tool_call_id=call["id"],
+                        )
+                    )
+    return fixed
+
+
 def _with_map_view(messages: List[BaseMessage]) -> List[BaseMessage]:
     """Add the current map view to the system message of this call only.
 
@@ -56,12 +114,7 @@ def _with_map_view(messages: List[BaseMessage]) -> List[BaseMessage]:
     call (also after a zoom earlier in the same request).
     """
     view = describe_map_view()
-    if not view:
-        return messages
-    first = messages[0] if messages else None
-    if isinstance(first, SystemMessage) and isinstance(first.content, str):
-        return [SystemMessage(content=f"{first.content}\n\n{view}")] + list(messages[1:])
-    return [SystemMessage(content=view)] + list(messages)
+    return _with_system_note(messages, view) if view else messages
 
 
 def build_graph_app(llm) -> Any:
@@ -73,7 +126,17 @@ def build_graph_app(llm) -> Any:
         bound_llm = llm
 
     def llm_node(state: AgentState) -> AgentState:
-        response = bound_llm.invoke(_with_map_view(_trim_context(state["messages"])))
+        history = _answer_open_tool_calls(state["messages"])
+        messages = _with_map_view(_trim_context(history))
+        at_limit = _tool_rounds(history) >= MAX_TOOL_ROUNDS
+        if at_limit:
+            messages = _with_system_note(messages, STEP_LIMIT_NOTE)
+        response = bound_llm.invoke(messages)
+        if at_limit and getattr(response, "tool_calls", None):
+            # Asked to answer, it still called tools: end the request here
+            # (without unanswered tool calls in the history)
+            text = response.content if isinstance(response.content, str) else ""
+            response = AIMessage(content=text.strip() or STEP_LIMIT_REPLY)
         return {"messages": [response]}
 
     def tool_node(state: AgentState) -> AgentState:
@@ -90,6 +153,8 @@ def build_graph_app(llm) -> Any:
                 tool_messages.append(
                     ToolMessage(content=content, tool_call_id=call["id"])
                 )
+            except RunCancelled:
+                raise
             except Exception as e:
                 tool_messages.append(
                     ToolMessage(

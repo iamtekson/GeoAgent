@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **Fixed: distances on layers in degrees.** "Buffer by 500 m" on a layer in EPSG:4326 (GPS data, OpenStreetMap downloads) used to buffer by 500 *degrees*, because QGIS measures distances in the layer's units. Distances are now always meters:
+  - A layer in degrees is reprojected to the UTM zone of its data first, as its own step. The reply says so, and the step is part of the exported model.
+  - In a layer measured in feet, distances are converted.
+  - *Select within a distance* in General mode works in meters too.
+  - Every layer list the model sees now gives each layer's coordinate system and units.
+- **Step limit in General mode:** after 6 rounds of tool use in one request, the assistant answers with what it has. Before, a request could keep calling the model and tools dozens of times, resending the whole conversation each time, which made some requests very slow and expensive.
+- **Stop button:** while a request runs, Send becomes Stop. A running algorithm is cancelled at once; otherwise the request stops before its next step. The conversation stays usable afterwards.
+- **Ollama context size:** a new Ollama setting, default 16,384 tokens. Ollama's own default of a few thousand tokens silently cut off GeoAgent's longer prompts, a likely cause of poor results with local models. It never exceeds what the model supports.
+- **No more silent loss of work:**
+  - Deleting a project file now asks first.
+  - Creating or loading a project asks first when unsaved changes or temporary layers would be lost.
+  - Answering No to removing a layer is reported as such; before, the assistant got no answer.
+- **Processing requests are planned with your layers:** splitting a request into tasks now sees the loaded layers and the map view.
+- **Numbers in Processing-mode replies:** the summary gets the results' statistics (such as *Raster layer statistics*), feature counts and small result tables. So "what is the mean slope?" or "how many …?" get an answer, not just a layer name.
+- **Save a layer:** saves to any format QGIS writes. A temporary result then reads from the saved file, so it's kept after QGIS closes. Saving the project names the temporary layers it doesn't keep.
+- **Raster values in General mode:** statistics of a band (whole raster or the current view), and the value at coordinates or a place name ("the elevation of Pokhara"). *Zoom to a place* now also gives the place's coordinates.
+- **Data from the web:**
+  - **Basemaps:** QGIS's saved XYZ connections such as OpenStreetMap, or any tile URL.
+  - **Web services:** WMS, WMTS, WFS and OGC API Features layers, listed for you to pick.
+  - **Satellite imagery and elevation:** from STAC catalogs. By default Earth Search (free): Sentinel-2, Landsat, Copernicus DEM. Search by area, date and cloud cover; tiles stream and are joined into one layer.
+  - **Administrative boundaries:** from geoBoundaries, with their license.
+
 - **The assistant knows your map view:** each request includes the map's coordinate system, scale and extent (also in longitude/latitude), so "in the current extent", "this map" or "here" work in both modes without being asked where you're looking. Processing mode uses it for extent parameters.
 - **Fixed:** QGIS froze while a layer was added from a URL (such as an OpenStreetMap download) or a large file: the download ran on QGIS's main thread. It now runs in the background, and only adding the finished layer touches QGIS's interface. Processing results are now also added to the project on the main thread, as QGIS requires.
 - **Fixed:** in long General-mode chats, Gemini rejected requests with "Please ensure that function call turn comes immediately after a user turn or after a function response turn". The shortened history sent to the model could start in the middle of an earlier request; it now always starts at one of your messages.

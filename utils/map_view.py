@@ -47,4 +47,27 @@ def describe_map_view() -> str:
         return ""
 
 
-__all__ = ["describe_map_view"]
+@qgis_main_thread
+def map_view_lonlat():
+    """The current map view as (west, south, east, north) in WGS 84, or None."""
+    iface = get_qgis_interface()
+    if not iface:
+        return None
+    canvas = iface.mapCanvas()
+    extent = canvas.extent()
+    crs = canvas.mapSettings().destinationCrs()
+    if extent.isEmpty() or not crs.isValid():
+        return None
+    to_wgs84 = QgsCoordinateTransform(
+        crs, QgsCoordinateReferenceSystem("EPSG:4326"), QgsProject.instance()
+    )
+    box = to_wgs84.transformBoundingBox(extent)
+    return (
+        max(box.xMinimum(), -180.0),
+        max(box.yMinimum(), -90.0),
+        min(box.xMaximum(), 180.0),
+        min(box.yMaximum(), 90.0),
+    )
+
+
+__all__ = ["describe_map_view", "map_view_lonlat"]

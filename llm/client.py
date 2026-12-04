@@ -15,9 +15,10 @@ def create_llm(provider: str, api_key: Optional[str] = None, **kwargs):
     Create a LangChain chat model based on the provider.
 
     Args:
-        provider: One of 'openai', 'google', 'ollama'
-        api_key: API key for providers that require it (openai, google)
-        **kwargs: Additional arguments like model, temperature, max_tokens, base_url
+        provider: One of 'openai', 'google', 'anthropic', 'ollama'
+        api_key: API key for providers that require it (openai, google, anthropic)
+        **kwargs: Additional arguments like model, temperature, max_tokens,
+            base_url and (Ollama) num_ctx
 
     Returns:
         Chat model instance
@@ -79,6 +80,11 @@ def create_llm(provider: str, api_key: Optional[str] = None, **kwargs):
         if kwargs.get("max_tokens"):
             ollama_kwargs["num_predict"] = kwargs["max_tokens"]
 
+        # Context window: without it Ollama uses its small default and
+        # silently drops the start of longer prompts
+        if kwargs.get("num_ctx"):
+            ollama_kwargs["num_ctx"] = int(kwargs["num_ctx"])
+
         return ChatOllama(**ollama_kwargs)
 
     else:
@@ -113,6 +119,30 @@ def ollama_model_exists(base_url: str, model_name: str) -> bool:
 
     except Exception:
         return False
+
+
+def ollama_context_length(base_url: str, model_name: str) -> Optional[int]:
+    """The largest context (in tokens) *model_name* supports, from Ollama.
+
+    Read from the model's metadata ("<architecture>.context_length" in
+    /api/show). None if Ollama doesn't say or can't be reached.
+    """
+    try:
+        response = requests.post(
+            f"{base_url}/api/show", json={"model": model_name}, timeout=5
+        )
+        if response.status_code != 200:
+            return None
+        info = response.json().get("model_info") or {}
+    except (requests.RequestException, ValueError) as e:
+        _logger.debug(f"Could not read the context length of {model_name}: {e}")
+        return None
+    lengths = [
+        int(value)
+        for key, value in info.items()
+        if key.endswith(".context_length") and isinstance(value, (int, float))
+    ]
+    return max(lengths) if lengths else None
 
 
 def ollama_pull_model(base_url: str, model_name: str) -> bool:

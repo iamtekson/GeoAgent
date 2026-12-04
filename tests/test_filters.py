@@ -140,7 +140,7 @@ class SelectByLocationTest(FilterToolsBase):
         reply = call(select_by_location, layer_name="sites", predicate="intersect", reference_layer_name="zones",
                      reference_selected_only=True, distance=500)
         self.assertEqual(self.selected_names(), ["O'Brien Park"])
-        self.assertIn("meters", reply)
+        self.assertIn("within 500 m", reply)
 
 
 class CalculateTest(FilterToolsBase):

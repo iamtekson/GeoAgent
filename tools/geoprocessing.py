@@ -19,6 +19,7 @@ from qgis.core import (
     QgsProcessingParameterEnum,
 )
 
+from ..utils import cancellation
 from ..utils.layer_loading import add_to_project, layers_from_source
 from ..utils.layer_matching import find_best_layer_match
 from ..logger.processing_logger import get_processing_logger
@@ -533,6 +534,174 @@ def validate_parameters(algorithm: str, parameters: Dict[str, Any]) -> List[str]
         return []
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Distances
+#
+# A distance parameter is in the units of its layer's coordinate system. The
+# model gives distances in meters; before running, they are converted into
+# the layer's units, and a vector layer in degrees (where "500 m" is no fixed
+# number of degrees) is first reprojected to the UTM zone of its data. The
+# reprojection is a real step: it is recorded for model export and its
+# result is added to the project, so nothing happens out of sight.
+# ─────────────────────────────────────────────────────────────────────────────
+def _number(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _layer_from_value(value: Any, context):
+    """The layer a parameter value refers to (id, name, path or source definition)."""
+    from qgis.core import QgsMapLayer, QgsProcessingFeatureSourceDefinition, QgsProcessingUtils
+
+    if isinstance(value, QgsMapLayer):
+        return value
+    if isinstance(value, QgsProcessingFeatureSourceDefinition):
+        value = value.source.staticValue()
+    if isinstance(value, str) and value:
+        return QgsProcessingUtils.mapLayerFromString(value, context)
+    return None
+
+
+def _reproject_for_meters(layer, value: Any, reprojected: Dict[str, str]):
+    """(layer id, step or None, target CRS, span) of *layer* in its UTM zone.
+
+    Reuses an earlier reprojection of the same layer from this request.
+    """
+    from qgis.core import QgsProcessingFeatureSourceDefinition, QgsProject
+    from ..utils.units import local_metric_crs
+
+    extent = layer.extent()
+    if isinstance(value, QgsProcessingFeatureSourceDefinition) and value.selectedFeaturesOnly:
+        extent = layer.boundingBoxOfSelected()
+    target, span = local_metric_crs(extent, layer.crs())
+    if target is None:
+        return None, None, None, 0.0
+    key = f"{layer.id()}|{target.authid()}"
+    if reprojected.get(key) and QgsProject.instance().mapLayer(reprojected[key]):
+        return reprojected[key], None, target, span
+
+    output = run_algorithm(
+        "native:reprojectlayer",
+        {"INPUT": value, "TARGET_CRS": target, "OUTPUT": "TEMPORARY_OUTPUT"},
+    )["OUTPUT"]
+    output.setName(_unique_layer_name(f"{layer.name()} ({target.authid()})"))
+    add_to_project([output])
+    reprojected[key] = output.id()
+    step = {
+        "algorithm": "native:reprojectlayer",
+        "operation": f"Reproject {layer.name()} to {target.authid()} to measure distances in meters",
+        "parameters": {
+            "INPUT": value if isinstance(value, str) else layer.id(),
+            "TARGET_CRS": target.authid(),
+            "OUTPUT": "TEMPORARY_OUTPUT",
+        },
+        "outputs": {"OUTPUT": output.id()},
+    }
+    return output.id(), step, target, span
+
+
+def metric_distances(
+    algorithm: str,
+    parameters: Dict[str, Any],
+    distance_unit: str = "meters",
+    reprojected: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, Any], List[str], List[Dict[str, Any]]]:
+    """Make the distance parameters mean what the user said.
+
+    Distances come in *distance_unit* (normally meters). Each one is
+    converted into its layer's units; a vector layer in degrees is replaced
+    by a copy reprojected to its UTM zone first. Degrees given as degrees are
+    left alone.
+
+    Args:
+        algorithm: Algorithm id.
+        parameters: Checked parameters.
+        distance_unit: Unit of the distance values ('meters', 'kilometers',
+            'feet', 'degrees', ...; QGIS's unit names).
+        reprojected: Reprojections made earlier in this request (updated).
+
+    Returns:
+        (parameters, notes for the user, reprojection steps that ran).
+    """
+    from qgis.core import QgsVectorLayer
+    from ..utils.units import meters_per_unit, meters_to_crs_units
+
+    params = dict(parameters)
+    reprojected = reprojected if reprojected is not None else {}
+    factor = meters_per_unit(distance_unit)
+    alg = QgsApplication.processingRegistry().algorithmById(algorithm)
+    if factor is None or alg is None:
+        return params, [], []
+
+    context = _processing_context()
+    notes: List[str] = []
+    steps: List[Dict[str, Any]] = []
+    # parent parameter -> [(distance parameter, meters)] for layers in degrees
+    in_degrees: Dict[str, List[Tuple[str, float]]] = {}
+    for definition in alg.parameterDefinitions():
+        name = definition.name()
+        value = _number(params.get(name))
+        if definition.type() != "distance" or not value:
+            continue
+        meters = value * factor
+        parent = definition.parentParameterName()
+        layer = _layer_from_value(params.get(parent), context) if parent else None
+        if layer is None or not layer.crs().isValid():
+            params[name] = meters
+            continue
+        crs = layer.crs()
+        if crs.isGeographic():
+            if isinstance(layer, QgsVectorLayer):
+                in_degrees.setdefault(parent, []).append((name, meters))
+            else:
+                notes.append(
+                    f"'{layer.name()}' is in degrees ({crs.authid()}), so {name} = {value:g} was "
+                    "used in degrees. Reproject it to a projected coordinate system to use meters."
+                )
+            continue
+        converted = meters_to_crs_units(meters, crs)
+        if converted is None:
+            continue
+        params[name] = converted
+        if abs(converted - meters) > 1e-9 * max(1.0, abs(meters)):
+            notes.append(
+                f"{name}: {meters:g} m is {converted:g} in the units of '{layer.name()}' ({crs.authid()})."
+            )
+
+    for parent, distances in in_degrees.items():
+        value = params.get(parent)
+        layer = _layer_from_value(value, context)
+        layer_id, step, target, span = _reproject_for_meters(layer, value, reprojected)
+        shown = ", ".join(f"{n} = {m:g} m" for n, m in distances)
+        if layer_id is None:
+            notes.append(
+                f"'{layer.name()}' is in degrees and has no features to place it, "
+                f"so {shown} could not be converted."
+            )
+            continue
+        params[parent] = layer_id
+        for name, meters in distances:
+            params[name] = meters
+        if step:
+            steps.append(step)
+        note = (
+            f"'{layer.name()}' is in degrees ({layer.crs().authid()}), so it was reprojected to "
+            f"{target.authid()} ({target.description()}) to measure {shown}; the result is in {target.authid()}."
+        )
+        if span > 18:
+            note += " The data spans a large area, so distances far from its center are approximate."
+        notes.append(note)
+    return params, notes, steps
+
+
 def _unique_layer_name(base: str) -> str:
     """Return a project-unique layer name derived from *base*."""
     from qgis.core import QgsProject
@@ -546,6 +715,43 @@ def _unique_layer_name(base: str) -> str:
     return f"{base} ({i})"
 
 
+def _result_values(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Plain values among an algorithm's outputs (statistics, counts, ...).
+
+    Algorithms such as raster layer statistics return their numbers this
+    way; layers and file paths are left out.
+    """
+    values = {}
+    for name, value in result.items():
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            values[name] = value
+        elif isinstance(value, str) and value and len(value) <= 200 and value != "TEMPORARY_OUTPUT":
+            path = value.split("|")[0]
+            if not os.path.splitext(path)[1] and not os.path.exists(path):
+                values[name] = value
+    return values
+
+
+def run_algorithm(algorithm: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
+    """processing.run() that stops when the user presses Stop.
+
+    Raises RunCancelled when stopped; a cancelled algorithm returns an empty
+    or partial result instead of an error, which must not be used.
+    """
+    import processing
+
+    feedback = cancellation.processing_feedback()
+    try:
+        result = processing.run(algorithm, parameters, feedback=feedback)
+    finally:
+        cancellation.release(feedback)
+    if feedback.isCanceled():
+        raise cancellation.RunCancelled()
+    return result
+
+
 @tool
 def execute_processing(algorithm: str, parameters: dict, **kwargs) -> dict:
     """
@@ -553,16 +759,16 @@ def execute_processing(algorithm: str, parameters: dict, **kwargs) -> dict:
 
     Returns a dict with 'success', 'output_layers' (project layer names usable
     as inputs for follow-up tasks), 'output_layer_ids' (same order), 'outputs'
-    (algorithm output name -> layer id), and the raw result.
+    (algorithm output name -> layer id), 'values' (plain outputs such as
+    statistics), and the raw result.
     """
     try:
-        import processing
         from qgis.core import QgsProject, QgsMapLayer
 
         if "OUTPUT" not in parameters:
             parameters["OUTPUT"] = "TEMPORARY_OUTPUT"
 
-        result = processing.run(algorithm, parameters, feedback=None)
+        result = run_algorithm(algorithm, parameters)
 
         project = QgsProject.instance()
         output_layers: List[str] = []
@@ -604,8 +810,11 @@ def execute_processing(algorithm: str, parameters: dict, **kwargs) -> dict:
             "output_layers": output_layers,
             "output_layer_ids": output_layer_ids,
             "outputs": outputs,
+            "values": _result_values(result),
             "result": {k: str(v) for k, v in result.items()},
         }
+    except cancellation.RunCancelled:
+        raise  # the user pressed Stop: not a failure to analyse or retry
     except Exception as e:
         import traceback
 
@@ -624,4 +833,6 @@ __all__ = [
     "get_algorithm_catalog",
     "normalize_parameters",
     "validate_parameters",
+    "metric_distances",
+    "run_algorithm",
 ]

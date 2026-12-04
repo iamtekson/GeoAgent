@@ -22,11 +22,12 @@ from qgis.core import (
 )
 
 from langchain_core.tools import tool
-from .geoprocessing import normalize_parameters, validate_parameters
+from .geoprocessing import normalize_parameters, run_algorithm, validate_parameters
 from ..logger.processing_logger import get_processing_logger
 from ..utils.canvas_refresh import get_qgis_interface, qgis_main_thread
 from ..utils.layer_columns import describe_columns
 from ..utils.layer_matching import find_layer
+from ..utils.units import local_metric_crs, meters_per_unit, meters_to_crs_units
 
 _logger = get_processing_logger()
 
@@ -47,17 +48,42 @@ def _vector_layer(layer_name: str):
 
 def _run(algorithm: str, parameters: dict) -> str:
     """Run a QGIS algorithm after processing mode's checks; '' or an error."""
-    import processing
-
     params, _ = normalize_parameters(algorithm, parameters)
     problems = validate_parameters(algorithm, params)
     if problems:
         return "**Error:** " + "; ".join(problems)
-    processing.run(algorithm, params)
+    run_algorithm(algorithm, params)
     iface = get_qgis_interface()
     if iface:
         iface.mapCanvas().refresh()
     return ""
+
+
+def _select_within_meters(layer, source, reference, selected_only: bool, meters: float, method: str):
+    """Select features of *layer* (in degrees) within *meters* of *source*.
+
+    A distance in a layer measured in degrees can't be given in meters, so
+    the reference features are buffered by *meters* in their UTM zone, and
+    the features of *layer* touching the buffer are selected (Select by
+    Location handles the different coordinate systems). Returns
+    (error or '', the CRS the distance was measured in).
+    """
+    extent = reference.boundingBoxOfSelected() if selected_only else reference.extent()
+    target, _ = local_metric_crs(extent, reference.crs())
+    if target is None:
+        return f"**Error:** {reference.name()} has no features to measure from.", None
+    metric = run_algorithm(
+        "native:reprojectlayer", {"INPUT": source, "TARGET_CRS": target, "OUTPUT": "TEMPORARY_OUTPUT"}
+    )["OUTPUT"]
+    zone = run_algorithm(
+        "native:buffer",
+        {"INPUT": metric, "DISTANCE": meters, "SEGMENTS": 32, "DISSOLVE": False, "OUTPUT": "TEMPORARY_OUTPUT"},
+    )["OUTPUT"]
+    error = _run(
+        "native:selectbylocation",
+        {"INPUT": layer.id(), "PREDICATE": ["intersect"], "INTERSECT": zone, "METHOD": method},
+    )
+    return error, target
 
 
 def _selection_reply(layer, name: str, what: str, columns: Iterable[str] = (), max_rows: int = 10) -> str:
@@ -135,6 +161,7 @@ def select_by_location(
     reference_selected_only: bool = False,
     distance: Optional[float] = None,
     method: str = "creating new selection",
+    distance_unit: str = "meters",
 ) -> str:
     """
     Select features by their spatial relation to another layer (QGIS's
@@ -149,10 +176,12 @@ def select_by_location(
         reference_selected_only: Use only the selected features of the
             reference layer, e.g. one city selected by name first.
         distance: Select features within this distance of the reference
-            features, in the map units of layer_name's CRS.
+            features, in meters (convert km, miles, ...), whatever the
+            layers' coordinate system.
         method: 'creating new selection', 'adding to current selection',
             'removing from current selection' or 'selecting within current
             selection'.
+        distance_unit: 'meters', or 'degrees' only if the user gave degrees.
 
     Examples:
         - select_by_location('parcels', 'are within', 'cities', reference_selected_only=True)
@@ -160,7 +189,7 @@ def select_by_location(
     """
     _logger.info(
         f"Selecting by location on '{layer_name}': {predicate} '{reference_layer_name}' "
-        f"(selected only: {reference_selected_only}, distance: {distance})"
+        f"(selected only: {reference_selected_only}, distance: {distance} {distance_unit})"
     )
     try:
         layer, name, error = _vector_layer(layer_name)
@@ -175,7 +204,29 @@ def select_by_location(
             else reference.id()
         )
         scope = "selected features of " if reference_selected_only else ""
-        if distance:
+        factor = meters_per_unit(distance_unit) if distance else None
+        if distance and factor is not None:
+            # Distance in meters (Select within Distance measures in the
+            # units of layer_name's coordinate system)
+            meters = float(distance) * factor
+            crs = layer.crs()
+            if crs.isGeographic():
+                error, measured_in = _select_within_meters(
+                    layer, source, reference, reference_selected_only, meters, method
+                )
+                what = (
+                    f"within {meters:g} m of {scope}{reference_name}, measured in "
+                    f"{measured_in.authid() if measured_in else 'meters'} since {name} is in degrees"
+                )
+            else:
+                value = meters_to_crs_units(meters, crs)
+                value = meters if value is None else value
+                error = _run(
+                    "native:selectwithindistance",
+                    {"INPUT": layer.id(), "REFERENCE": source, "DISTANCE": value, "METHOD": method},
+                )
+                what = f"within {meters:g} m of {scope}{reference_name}"
+        elif distance:
             units = QgsUnitTypes.toString(layer.crs().mapUnits())
             error = _run(
                 "native:selectwithindistance",

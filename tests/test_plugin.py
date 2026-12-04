@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -14,12 +15,13 @@ from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QEventLoop, QSettings, QTimer, QUrl
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import QFileDialog, QMainWindow, QTextBrowser
-from qgis.core import Qgis
+from qgis.core import Qgis, QgsProject
 
 import geo_agent.geo_agent as plugin_module
 from geo_agent.agents.graph import build_unified_graph
 from geo_agent.dialogs.geo_agent_dialog import GeoAgentDialog
 from geo_agent.logger.logger import UILogHandler
+from geo_agent.utils import cancellation
 
 SCHEME = plugin_module.MODEL_LINK_SCHEME
 
@@ -263,6 +265,7 @@ class PluginTest(unittest.TestCase):
                 lambda: self.dlg.custom_apikey.setText("another-key"),
                 lambda: self.dlg.ollama_base_url.setText("http://example.org:11434"),
                 lambda: self.dlg.ollama_model_name.setText("llama3.1:8b"),
+                lambda: self.dlg.ollama_num_ctx.setValue(self.dlg.ollama_num_ctx.value() + 2048),
             ]
             for expected_calls, change in enumerate(changes, start=1):
                 change()
@@ -312,6 +315,70 @@ class PluginTest(unittest.TestCase):
             with self.assertLogs("geo_agent.ui", level="DEBUG") as logs:
                 self.plugin._on_qgis_message("hello", "Test", qgis_level)
             self.assertEqual(logs.records[0].levelname, log_level, qgis_level)
+
+    def test_21_send_becomes_stop_and_stops_the_request(self):
+        def wait_for_stop(_messages):
+            deadline = time.monotonic() + 30
+            while not cancellation.stop_requested() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return params(INPUT="rivers", DISTANCE=10)
+
+        llm = FakeLLM({
+            "TaskDecomposition": [decomposition(task(1, "Buffer rivers", "buffer", ["buffer"], geo=True))],
+            "AlgorithmSelection": [selection("native:buffer")],
+            "ParameterGathering": [wait_for_stop],
+        })
+        self.use_app(llm, "processing")
+        layers_before = len(QgsProject.instance().mapLayers())
+        self.dlg.question.setText("buffer the rivers")
+        self.plugin.send_message()
+        worker = self.plugin._worker_thread
+        self.assertEqual(self.dlg.send_chat.text(), "Stop")
+        self.assertTrue(self.dlg.send_chat.isEnabled())
+        self.assertFalse(self.dlg.question.isEnabled())
+
+        self.plugin.send_message()  # pressing the button again stops
+        self.assertEqual(self.dlg.send_chat.text(), "Stopping...")
+        loop = QEventLoop()
+        worker.finished.connect(loop.quit)
+        QTimer.singleShot(60000, loop.quit)
+        if worker.isRunning():
+            loop.exec()
+        for _ in range(5):
+            QEventLoop().processEvents()
+
+        last_reply = self.dlg.llm_response.toPlainText().split("Agent:")[-1]
+        self.assertIn("Stopped", last_reply)
+        self.assertEqual(self.dlg.send_chat.text(), "Send")
+        self.assertTrue(self.dlg.question.isEnabled())
+        self.assertIsNone(self.plugin._worker_thread)
+        self.assertEqual(len(QgsProject.instance().mapLayers()), layers_before)  # buffer never ran
+        self.assertEqual(llm.count("invoke"), 0)  # no summary
+
+    def test_22_ollama_context_size_is_saved(self):
+        self.dlg.ollama_num_ctx.setValue(32768)
+        self.dlg._save_settings()
+        reopened = GeoAgentDialog(None)
+        try:
+            self.assertEqual(reopened.ollama_num_ctx.value(), 32768)
+        finally:
+            self.dlg.ollama_num_ctx.setValue(16384)
+            self.dlg._save_settings()
+            reopened.deleteLater()
+
+    def test_23_ollama_context_size_reaches_the_model_within_its_limit(self):
+        from geo_agent.llm import client
+
+        self.dlg.model.setCurrentIndex(self.dlg.model.findText("Ollama"))
+        self.dlg.ollama_num_ctx.setValue(16384)
+        with mock.patch.object(client, "ollama_model_exists", return_value=True), \
+                mock.patch.object(client, "ollama_context_length", return_value=131072):
+            self.plugin._initialize_agent("Ollama", temperature=0.2, max_tokens=100, mode="general")
+        self.assertEqual(self.plugin.llm.num_ctx, 16384)
+        with mock.patch.object(client, "ollama_model_exists", return_value=True), \
+                mock.patch.object(client, "ollama_context_length", return_value=8192):
+            self.plugin._initialize_agent("Ollama", temperature=0.2, max_tokens=100, mode="general")
+        self.assertEqual(self.plugin.llm.num_ctx, 8192)  # never more than the model supports
 
     def test_99_unload_twice_is_safe(self):
         # Runs last: tearDownClass unloads again

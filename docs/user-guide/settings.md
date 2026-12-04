@@ -12,5 +12,6 @@ The Settings tab of the GeoAgent panel. The **i** buttons next to each option ex
 | **After a processing run** | Open each processing run in the Model Designer, ask to save it as `.model3`, or just show the result (default). See [Model export](model-export.md). |
 | **Model Name** / **API Key** | For OpenAI, Gemini and Anthropic: the model to use and your key. |
 | **Ollama Base URL** / **Ollama Model Name** | For Ollama: the server address (default `http://localhost:11434`) and the model. |
+| **Context Size** | For Ollama: how much text (in tokens) the model reads per request, default 16,384. Ollama's own default is only a few thousand tokens and silently cuts off longer prompts. Larger values need more memory; GeoAgent never asks for more than the model supports. |
 | **Check / Install Dependencies** | Installs missing Python packages. See [Installation](../installation.md#install-the-python-dependencies). |
 | **Save Settings** | Keeps all of the above across QGIS restarts, with a separate API key per provider. |

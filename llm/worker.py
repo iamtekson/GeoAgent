@@ -1,6 +1,7 @@
 from qgis.PyQt.QtCore import QThread, pyqtSignal
 
 from .usage import TokenUsageTracker
+from ..utils.cancellation import CancelCallback, RunCancelled, stop_requested
 
 
 class LLMWorker(QThread):
@@ -9,6 +10,7 @@ class LLMWorker(QThread):
     finished = pyqtSignal()  # Emitted when inference complete
     error = pyqtSignal(str)  # Emitted on error
     result_ready = pyqtSignal(object)  # Emitted result (AIMessage, ToolMessage, etc.)
+    cancelled = pyqtSignal()  # Emitted when the user stopped the request
 
     def __init__(self, app, thread_id: str, messages, invoke_app_async):
         super().__init__()
@@ -34,13 +36,20 @@ class LLMWorker(QThread):
                         self.app,
                         thread_id=self.thread_id,
                         messages=self.messages,
-                        callbacks=[self.usage],
+                        # CancelCallback stops the run at its next step after Stop
+                        callbacks=[self.usage, CancelCallback()],
                     )
                 )
                 self.result_ready.emit(last_msg)
             finally:
                 loop.close()
+        except RunCancelled:
+            self.cancelled.emit()
         except Exception as e:
-            self.error.emit(str(e))
+            # An error after Stop comes from the stop itself (whatever wrapped it)
+            if stop_requested():
+                self.cancelled.emit()
+            else:
+                self.error.emit(str(e))
         finally:
             self.finished.emit()
