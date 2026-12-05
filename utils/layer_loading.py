@@ -80,7 +80,9 @@ def add_to_project(layers: List, at_bottom: bool = False) -> None:
     Loading (downloads, big files, processing) can then run in the background
     without freezing QGIS. Layers belong to the thread that created them, and
     Qt only lets that thread hand them over, so they are moved to the main
-    thread here before it adds them.
+    thread here before it adds them. (Their coordinate system stays tied to
+    the thread that made it, which is why those threads live as long as
+    QGIS: see llm/worker.py.)
 
     *at_bottom* puts them at the bottom of the layer list (drawn below the
     other layers), as for a basemap.

@@ -29,7 +29,7 @@ QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
 A passing run ends with:
 
 ```
-Ran 196 tests in 17.2s
+Ran 197 tests in 20.9s
 
 OK (skipped=4)
 ```
@@ -269,6 +269,7 @@ These use the real `GeoAgent` class, dialog, and background worker thread, with 
 | `test_21_send_becomes_stop_and_stops_the_request` | while a request runs, Send reads *Stop*; pressing it stops the request before its algorithm runs, says so in the chat, and Send comes back |
 | `test_22_ollama_context_size_is_saved` | *Save settings* keeps the Ollama context size |
 | `test_23_ollama_context_size_reaches_the_model_within_its_limit` | the context size is passed to Ollama, but never more than the model supports |
+| `test_24_layer_from_an_earlier_request_is_really_reprojected` | a layer GeoAgent loaded in one request, buffered by 500 m in the next, is a real 500 m buffer (about 10.6 km² for a 9.85 km line). Before the fix, its reprojection to UTM kept the degree coordinates, giving a circle around a tiny line |
 | `test_99_unload_twice_is_safe` | unloading the plugin twice doesn't fail |
 | `UILogHandlerTest.test_deleted_logs_tab_is_dropped_not_crashed_on` | after the Logs tab is deleted (plugin unloaded), logging carries on without errors |
 

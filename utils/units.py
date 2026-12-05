@@ -63,6 +63,20 @@ def meters_to_crs_units(meters: float, crs: QgsCoordinateReferenceSystem) -> Opt
     return meters * QgsUnitTypes.fromUnitToUnitFactor(Qgis.DistanceUnit.Meters, unit)
 
 
+def crs_works(crs: QgsCoordinateReferenceSystem) -> bool:
+    """False when QGIS can't transform coordinates from *crs*.
+
+    QGIS then leaves coordinates as they are without an error: a
+    reprojection would copy them unchanged. (It happens to a coordinate
+    system made in a thread that has ended; see llm/worker.py.)
+    """
+    if not crs.isValid():
+        return True  # nothing to transform
+    other = "EPSG:3857" if crs.authid() == "EPSG:4326" else "EPSG:4326"
+    transform = QgsCoordinateTransform(crs, QgsCoordinateReferenceSystem(other), QgsProject.instance())
+    return transform.isValid()
+
+
 def _lonlat_extent(extent: QgsRectangle, crs: QgsCoordinateReferenceSystem) -> Optional[QgsRectangle]:
     if extent is None or extent.isNull() or not crs.isValid():
         return None
@@ -102,6 +116,7 @@ def local_metric_crs(
 
 
 __all__ = [
+    "crs_works",
     "crs_summary",
     "meters_per_unit",
     "meters_to_crs_units",

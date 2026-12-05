@@ -87,6 +87,8 @@ Slow work stays in the worker thread, with only its last step on the main thread
 
 Layers made in the worker thread belong to it, so `add_to_project` (`utils/layer_loading.py`) moves them to the main thread before adding them to the project there. QGIS's project and layer tree must only be changed from the main thread.
 
+The graph's steps run in the event loop's default executor, and that executor is one pool of threads for the whole QGIS session (`_SessionExecutor` in `llm/worker.py`), not a new pool per request. A coordinate system made in a thread, such as that of a layer loaded or produced there, is tied to that thread's PROJ context. Once the thread ends, QGIS can't transform it, and leaves coordinates unchanged without an error. With a pool per request, a layer loaded in one request was "reprojected" to UTM in the next with its degree coordinates untouched, and a 500 m buffer was drawn as a circle hundreds of degrees wide. `crs_works` (`utils/units.py`) guards the distance conversion against this: it stops with a message instead of reprojecting. `test_plugin.py`'s `test_24` covers it.
+
 ### Stopping a request
 
 While a request runs, the Send button is a Stop button (`GeoAgent.stop_request`). Stop sets a flag in `utils/cancellation.py`:

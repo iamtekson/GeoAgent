@@ -576,7 +576,15 @@ def _reproject_for_meters(layer, value: Any, reprojected: Dict[str, str]):
     Reuses an earlier reprojection of the same layer from this request.
     """
     from qgis.core import QgsProcessingFeatureSourceDefinition, QgsProject
-    from ..utils.units import local_metric_crs
+    from ..utils.units import crs_works, local_metric_crs
+
+    # A reprojection from a CRS QGIS can't transform would copy the
+    # coordinates unchanged: stop rather than run on that
+    if not crs_works(layer.crs()):
+        raise RuntimeError(
+            f"QGIS can't transform the coordinates of '{layer.name()}' ({layer.crs().authid()}). "
+            "Remove the layer and add it again, or restart QGIS."
+        )
 
     extent = layer.extent()
     if isinstance(value, QgsProcessingFeatureSourceDefinition) and value.selectedFeaturesOnly:

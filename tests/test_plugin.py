@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Plugin-level flow: real GeoAgent class and worker thread, stub QGIS iface."""
 import importlib.util
+import json
 import logging
 import os
 import shutil
@@ -15,7 +16,7 @@ from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QEventLoop, QSettings, QTimer, QUrl
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import QFileDialog, QMainWindow, QTextBrowser
-from qgis.core import Qgis, QgsProject
+from qgis.core import Qgis, QgsDistanceArea, QgsProject
 
 import geo_agent.geo_agent as plugin_module
 from geo_agent.agents.graph import build_unified_graph
@@ -379,6 +380,38 @@ class PluginTest(unittest.TestCase):
                 mock.patch.object(client, "ollama_context_length", return_value=8192):
             self.plugin._initialize_agent("Ollama", temperature=0.2, max_tokens=100, mode="general")
         self.assertEqual(self.plugin.llm.num_ctx, 8192)  # never more than the model supports
+
+    def test_24_layer_from_an_earlier_request_is_really_reprojected(self):
+        # Reported: a layer GeoAgent loaded in one request (a background
+        # thread), buffered by 500 m in the next, came out as a huge circle:
+        # the reprojection to UTM left the degree coordinates as they were
+        folder = tempfile.mkdtemp(prefix="geoagent-crs-")
+        path = os.path.join(folder, "stream.geojson")
+        line = {"type": "LineString", "coordinates": [[85.30, 27.70], [85.40, 27.70]]}  # about 9.85 km
+        with open(path, "w") as f:
+            json.dump({"type": "FeatureCollection",
+                       "features": [{"type": "Feature", "properties": {}, "geometry": line}]}, f)
+        try:
+            load = [{"name": "add_layer_to_qgis", "args": {"path_or_url": path}, "id": "load"}]
+            self.use_app(FakeLLM({}, tool_calls=[load, None]), "general")
+            self.send("load the stream")
+            before = set(QgsProject.instance().mapLayers())
+            self.use_app(FakeLLM({
+                "TaskDecomposition": [decomposition(task(1, "Buffer stream by 500 m", "buffer", ["buffer"], geo=True))],
+                "AlgorithmSelection": [selection("native:buffer")],
+                "ParameterGathering": [params(INPUT="stream", DISTANCE=500)],
+            }), "processing")
+            self.send("buffer the stream by 500 m")
+            added = [QgsProject.instance().mapLayer(i) for i in set(QgsProject.instance().mapLayers()) - before]
+            buffered = next(lyr for lyr in added if lyr.name().startswith("Buffered"))
+            measure = QgsDistanceArea()
+            measure.setSourceCrs(buffered.crs(), QgsProject.instance().transformContext())
+            measure.setEllipsoid("WGS84")
+            area = sum(measure.measureArea(f.geometry()) for f in buffered.getFeatures())
+            # 9.85 km x 1 km plus the round ends: about 10.6 km2 (the bug gave 0.8)
+            self.assertAlmostEqual(area / 1e6, 10.6, delta=0.6)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
     def test_99_unload_twice_is_safe(self):
         # Runs last: tearDownClass unloads again

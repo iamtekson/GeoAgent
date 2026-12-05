@@ -27,7 +27,7 @@ from ..logger.processing_logger import get_processing_logger
 from ..utils.canvas_refresh import get_qgis_interface, qgis_main_thread
 from ..utils.layer_columns import describe_columns
 from ..utils.layer_matching import find_layer
-from ..utils.units import local_metric_crs, meters_per_unit, meters_to_crs_units
+from ..utils.units import crs_works, local_metric_crs, meters_per_unit, meters_to_crs_units
 
 _logger = get_processing_logger()
 
@@ -68,6 +68,12 @@ def _select_within_meters(layer, source, reference, selected_only: bool, meters:
     Location handles the different coordinate systems). Returns
     (error or '', the CRS the distance was measured in).
     """
+    for checked in (layer, reference):
+        if not crs_works(checked.crs()):  # a reprojection would copy coordinates unchanged
+            return (
+                f"**Error:** QGIS can't transform the coordinates of '{checked.name()}'. "
+                "Remove the layer and add it again, or restart QGIS."
+            ), None
     extent = reference.boundingBoxOfSelected() if selected_only else reference.extent()
     target, _ = local_metric_crs(extent, reference.crs())
     if target is None:

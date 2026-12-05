@@ -467,6 +467,7 @@ def build_geoprocessing_subgraph(llm) -> Any:
                 "error_message": f"Could not convert the distances to the layer's units: {e}",
                 "success": False,
                 "validation_failed": False,
+                "no_retry": True,  # not something other parameters would fix
             }
         for note in distance_notes:
             _logger.info(f"GEO distance: {note}")
