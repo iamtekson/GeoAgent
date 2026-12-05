@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.1.0
 
 - **Fixed: layers from an earlier request weren't reprojected.** A layer GeoAgent had loaded or made in one request couldn't be transformed to another coordinate system in a later one: QGIS kept the coordinates unchanged without an error. A 500 m buffer of a river in EPSG:4326 then came out as one enormous circle. Layers and results now stay usable across requests.
 - **Fixed: distances on layers in degrees.** "Buffer by 500 m" on a layer in EPSG:4326 (GPS data, OpenStreetMap downloads) used to buffer by 500 *degrees*, because QGIS measures distances in the layer's units. Distances are now always meters:
