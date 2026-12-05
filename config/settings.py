@@ -38,6 +38,11 @@ SUPPORTED_MODELS = {
 # Default model
 DEFAULT_MODEL = "Ollama"
 
+# Ollama context window (num_ctx), in tokens. Ollama's own default is a few
+# thousand tokens and it silently drops the start of longer prompts; GeoAgent's
+# parameter and algorithm-selection prompts are often longer than that.
+DEFAULT_OLLAMA_NUM_CTX = 16384
+
 # Temperature settings
 DEFAULT_TEMPERATURE = 0.2
 MIN_TEMPERATURE = 0.0

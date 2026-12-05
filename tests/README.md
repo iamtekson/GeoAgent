@@ -29,12 +29,14 @@ QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
 A passing run ends with:
 
 ```
-Ran 77 tests in 11.1s
+Ran 197 tests in 20.9s
 
-OK
+OK (skipped=4)
 ```
 
-Log lines such as `GEO execute failed: Field 'no_such_field' was not found` are expected: the retry tests make steps fail on purpose.
+The 4 skipped tests send real requests to public web services (Earth Search, geoBoundaries, demo WFS and OGC API servers). To run them too, set `GEOAGENT_NETWORK_TESTS=1` first (PowerShell: `$env:GEOAGENT_NETWORK_TESTS = "1"`).
+
+Log lines such as `GEO execute failed: Operator 'begins with' can be used only with string fields` or `GEO pre-flight check failed: ...` are expected: the retry tests make steps fail on purpose.
 
 ### Running part of the suite
 
@@ -64,6 +66,12 @@ cd tests
 | `…test_unresolvable_value_is_left_for_validation` | unknown names are left alone, not guessed |
 | `…test_unknown_algorithm_returns_input_unchanged` | normalization never fails the run |
 | `ValidateParametersTest` (3 tests) | the pre-flight check passes valid input, names every bad value, and reports unknown algorithms |
+| `AlgorithmSearchTest.test_task_with_llm_keywords` | with the LLM's search keywords, the right algorithm (Voronoi, extract by expression, count points in polygon, buffer) is in the top 3 |
+| `…test_common_words_and_numbers_barely_count` | "the", "by" and "500" don't push other algorithms above buffer, without any stopword list |
+| `ColumnParametersTest.test_unknown_field_is_rejected_with_the_real_columns` | an unknown `FIELD` is rejected, listing the layer's columns with their values |
+| `…test_expression_with_unknown_column_is_rejected` | an expression naming a missing column is rejected (QGIS would run it and match nothing) |
+| `…test_valid_columns_pass` | valid field and expression parameters pass |
+| `…test_invalid_option_lists_the_options` | an invalid option (`"inside"`) is rejected with QGIS's option list |
 | `AlgorithmMetadataTest.test_parameter_flags` | advanced/hidden flags are reported per parameter |
 | `ExecuteProcessingTest.test_outputs_get_ids_and_unique_names` | results carry layer ids, and repeated runs get unique layer names |
 
@@ -73,6 +81,7 @@ cd tests
 | --- | --- |
 | `RoutingAndWiringTest.test_without_flag_routing_falls_back_to_llm_as_before` | without `is_geoprocessing`, the exact old sequence of LLM calls runs |
 | `…test_flag_from_decomposition_skips_routing_call` | with the flag, no routing LLM call is made |
+| `…test_failed_routing_falls_back_on_the_decomposition` | if the routing call fails, a task with an algorithm hint/keywords is geoprocessing, and one without is handled by the LLM task |
 | `…test_gather_prompt_lists_advanced_params_and_dependency` | advanced parameters are listed separately, and the dependency hint appears |
 | `…test_slips_are_normalized_before_execution` | wrong case, near-miss names, and enum labels still run, wired to the right layers |
 | `…test_repeated_run_uses_its_own_output` | a second identical run wires to its own buffer, not the first run's |
@@ -82,8 +91,110 @@ cd tests
 | `…test_wrong_algorithm_reselects` | a "wrong algorithm" failure picks another |
 | `…test_failed_analysis_falls_back_to_reselection` | if error analysis itself fails, behaviour is as before (re-select) |
 | `…test_same_algorithm_retried_only_once` | a second failure with the same algorithm excludes it |
-| `LayerListingTest.test_every_layer_kind_is_listed` | the layer list the LLM sees describes vector (with geometry), raster, geometry-less and other layer kinds |
+| `FilterStepTest.test_filtered_features_feed_the_next_step_and_the_model` | an extract step feeds only the matching features to the buffer, its `user_note` reaches the summary, and both steps are wired in the exported model |
+| `…test_columns_listed_only_for_column_parameters` | the gather prompt lists layer columns (with values) for extract-by-expression, not for buffer |
+| `…test_misspelled_column_is_rejected_and_regathered` | a misspelled column is rejected before running; the retry prompt lists the real columns |
+| `…test_question_from_the_llm_stops_without_retries` | a `clarification` from the LLM stops the run without retries, and the summary is asked to put the question to the user |
+| `…test_empty_result_stops_the_steps_that_use_it` | a filter result with no features stops the steps that depend on it |
+| `…test_unknown_field_rejected_before_running` | an unknown `FIELD` is rejected before running, and the retry prompt lists the layer's columns |
+| `LlmTaskOutcomeTest.test_tool_error_fails_the_task_and_stops_the_run` | a tool error fails the task instead of being reported as success |
+| `…test_error_then_success_is_a_success` | a tool call that failed, then succeeded on a second try, counts as success |
+| `…test_selection_feeding_a_processing_step_is_saved_as_a_layer` | a selection made for a later processing step is saved as a layer, so only the selected features are buffered |
+| `LayerListingTest.test_every_layer_kind_is_listed` | the layer list the LLM sees describes vector (with geometry), raster, geometry-less and other layer kinds, each with its coordinate system and units |
+| `ContextAndNumbersTest.test_decomposition_sees_layers_and_map_view` | splitting the request into tasks sees the loaded layers and the map view |
+| `…test_summary_gets_the_numbers` | the summary is given an algorithm's statistics (raster layer statistics' `MEAN`) and the feature count of each result |
 | `CheckpointTest.test_steps_survive_the_checkpointer` | executed steps can be read back from the saved conversation state |
+
+### `test_distances.py`: distances in meters (`utils/units.py`, `metric_distances` in `tools/geoprocessing.py`)
+
+| Test | Checks that |
+| --- | --- |
+| `UnitsTest` (3 tests) | QGIS's own unit names convert to meters (`km`, `feet`; degrees stay degrees); the UTM zone (or polar CRS) of the data is picked; CRS descriptions read `EPSG:4326, degrees` |
+| `MetricDistancesTest.test_layer_in_meters_is_left_alone` | nothing changes for a layer in meters |
+| `…test_layer_in_degrees_is_reprojected_to_its_utm_zone` | a layer in EPSG:4326 is reprojected to EPSG:32645 (Kathmandu), the step is recorded, and a second distance step reuses it |
+| `…test_degrees_given_as_degrees_stay` | a distance the user gave in degrees is used as is |
+| `…test_kilometers_become_meters` / `…test_projected_layer_in_feet_gets_feet` | other units are converted, including into a CRS measured in US feet |
+| `…test_buffer_of_500_m_is_500_m` | a 500 m buffer of a point in degrees has the area of a 500 m circle |
+| `ProcessingRunTest` (3 tests) | a processing buffer of a layer in degrees is 500 m on the ellipsoid; the user and the summary are told; the reprojection is a wired step of the exported model; the prompts show each layer's units |
+| `SelectWithinMetersTest` (2 tests) | *select within 1000 m* on a layer in degrees selects the points 0 m and 800 m away, not the one 3 km away; kilometers work too |
+
+### `test_stop.py`: the Stop button (`utils/cancellation.py`)
+
+| Test | Checks that |
+| --- | --- |
+| `test_algorithm_is_cancelled` / `test_algorithm_runs_without_stop` | a stop cancels an algorithm through its feedback; without one it runs |
+| `test_processing_run_stops_before_the_next_step` | after Stop, no further algorithm, LLM call or summary runs |
+| `test_general_mode_history_stays_valid_after_a_stop` | the next message after a stop works, the stopped tool call never runs, and every tool call sent to the provider has a result |
+| `test_unanswered_tool_calls_get_a_result` | tool calls left without results by a stop get one before the next message |
+
+### `test_data_tools.py`: saving, raster values and data from the web (`tools/io.py`, `tools/analysis.py`, `tools/web_data.py`)
+
+Web replies are scripted, so these run offline, except `LiveServicesTest` (see above).
+
+| Test | Checks that |
+| --- | --- |
+| `SaveLayerTest` (5 tests) | a temporary result is saved to a GeoPackage and the layer then reads from it; an existing file is only replaced after a Yes; rasters save as GeoTIFF; web layers can't be saved; saving the project names the temporary layers it doesn't keep |
+| `RasterToolsTest` (6 tests) | statistics match QGIS's, for the whole raster or the current view; the value at a point or a geocoded place; a missing band or a point outside is an error |
+| `BasemapTest` (4 tests) | through *Add a layer*: a saved XYZ connection is added below the other layers with its zoom levels; any tile URL works; an unknown name lists the saved connections; files aren't mistaken for tiles |
+| `WebServiceTest` (3 tests) | through *Add a layer* with `service`: a service's layers are listed, and the one asked for is added; an unknown service type lists the supported ones |
+| `StacTest` (5 tests) | without an asset, items are listed (map view, newest first, date and cloud filters, image assets only) and nothing is added; with one, the newest item is added; chosen items are mosaicked into one layer; a missing asset lists the others; public `s3://` links stream over HTTPS |
+| `AdminBoundariesTest` (2 tests) | geoBoundaries boundaries are added with their license in the layer metadata; a country must be an ISO code |
+| `LiveServicesTest` (4 tests, network) | real requests: a WFS's layers, an OGC API Features layer, a Sentinel-2 listing and a Copernicus DEM mosaic, Nepal's 7 provinces |
+
+### `test_graph.py`: General mode's conversation window (`agents/graph.py`)
+
+| Test | Checks that |
+| --- | --- |
+| `TrimContextTest` (3 tests) | short chats are sent whole; a trimmed window starts at a user message; a request longer than the window is kept whole |
+| `GeneralModeHistoryTest.test_every_llm_call_opens_with_a_user_message` | replays a three-request chat that passes the 20-message window mid-request: every LLM call still opens with a user message (Gemini rejected the old window) |
+| `StepLimitTest.test_a_request_stops_calling_tools_after_the_limit` | a model that keeps calling tools gets 6 rounds, is then told to answer, and a further tool call becomes a plain reply; the next request starts a new count |
+
+### `test_map_view.py`: the map view given to the model (`utils/map_view.py`)
+
+| Test | Checks that |
+| --- | --- |
+| `DescribeMapViewTest` (3 tests) | a projected view gives its CRS, scale, QGIS extent string and longitude/latitude bounds; a geographic view keeps degree precision; without a map there's nothing |
+| `ModelSeesTheMapViewTest.test_general_mode_sends_it_with_each_call_without_storing_it` | General mode adds the view to the system message of each LLM call, and the saved chat stays unchanged |
+| `…test_processing_prompts_include_it` | the parameter-filling prompt and tool-using tasks in Processing mode get the view |
+
+### `test_io.py`: adding layers and zooming (`tools/io.py`, `utils/layer_loading.py`)
+
+| Test | Checks that |
+| --- | --- |
+| `AddLayerTest.test_every_table_of_a_geopackage` | both tables of a two-layer GeoPackage are added |
+| `…test_one_table_of_a_geopackage` | `\|layername=pts` adds just that table, under the given name |
+| `…test_format_detected_by_qgis` | FlatGeobuf, ASCII grid and GeoTIFF load as the right layer type, without an extension list |
+| `…test_folder_like_the_qgis_browser` | a folder adds its shapefile and GeoTIFF, not the shapefile's side files, text or `.aux.xml` files; subfolders only when asked |
+| `…test_empty_folder` | a folder with no layers is an error |
+| `…test_not_a_layer` | an HTML file and a missing file are errors, and nothing is added |
+| `LoadingThreadTest.test_add_layer_loads_in_the_background` | called from a worker thread, *Add layer* reads the source on that thread (QGIS isn't frozen) and the added layer belongs to the main thread |
+| `…test_processing_results_are_added_on_the_main_thread` | a processing result made in a worker thread is added to the project on the main thread |
+| `ZoomToPlaceTest.test_zooms_to_the_place_extent_in_the_map_crs` | the map zooms to the place's extent, converted to the map's CRS; other places with the same name are mentioned (the geocoder is replaced, so the test is offline) |
+| `…test_a_point_without_extent_keeps_the_scale` | a place with no extent is centred without changing the scale |
+| `…test_nothing_found` | an unknown place is an error and the map doesn't move |
+| `ProjectSafetyTest.test_remove_layer_cancelled_says_so` | removing a layer needs a Yes, and a No is reported as cancelled (the dialog is replaced) |
+| `…test_deleting_a_project_file_asks_first` | a project file is only deleted after a Yes |
+| `…test_new_project_asks_before_losing_temporary_layers` | a new project asks first when temporary layers would be lost, naming them |
+| `…test_bad_extension_fails_before_closing_anything` | an invalid file name fails before the current project is closed |
+| `…test_loading_a_project_asks_when_work_would_be_lost` | loading asks only when unsaved work would be lost |
+| `…test_layer_list_shows_coordinate_system` | the layer list gives each layer's CRS and units |
+
+### `test_layer_matching.py`: layer-name matching (`utils/layer_matching.py`)
+
+| Test | Checks that |
+| --- | --- |
+| `FindBestLayerMatchTest` (5 tests) | extra words in the request ("the rivers layer", "stream network of nepal") still find the layer; the name covering most words wins; near-misses and case; non-English letters are kept; nothing similar gives no match |
+
+### `test_filters.py`: selection tools (`tools/filters.py`)
+
+These call the tools on small memory layers, with a stub map canvas; QGIS's own selection algorithms do the work.
+
+| Test | Checks that |
+| --- | --- |
+| `SelectByExpressionTest` (7 tests) | `ILIKE` ignores case and the reply lists the selection; an unknown column lists the real columns and leaves the selection alone; selection methods combine; an unknown method lists QGIS's options; an empty result shows the values of the columns used; QGIS functions (`$area = maximum($area)`) work; invalid expressions are errors |
+| `SelectByLocationTest` (5 tests) | layers in different CRSs; "within" maps to QGIS's "are within"; only the selected reference features; an unknown predicate lists the options; within a distance in meters |
+| `CalculateTest` (4 tests) | counts with a filter; sums over the selection; lengths in the project's units (meters, not degrees); an unknown column lists the real columns |
+| `SelectionHelpersTest` (2 tests) | zoom to and clear the selection; column listings show values and ranges |
 
 ### `test_model_export.py`: model export (`utils/model_export.py`)
 
@@ -150,11 +261,15 @@ These use the real `GeoAgent` class, dialog, and background worker thread, with 
 | `test_13_clear_chat_forgets_runs` | Clear Chat forgets the runs and their links |
 | `test_14_after_run_setting_is_saved` | *Save settings* keeps the *After a processing run* choice |
 | `test_15_first_message_builds_agent_once` | the first message builds the LLM client and graph once, not twice |
-| `test_16_any_changed_setting_rebuilds_agent` | changing max tokens, model name, API key or an Ollama setting applies to the next message; unchanged settings don't rebuild |
+| `test_16_any_changed_setting_rebuilds_agent` | changing max tokens, model name, API key or an Ollama setting (including the context size) applies to the next message; unchanged settings don't rebuild |
 | `test_17_initialize_agent_builds_both_modes` | the real provider setup builds both modes (skipped without `langchain-openai`) |
 | `test_18_error_log_falls_back_when_file_is_unwritable` | if the error-log file can't be written, the error still reaches the QGIS log |
 | `test_19_corrupted_saved_setting_does_not_block_the_panel` | a corrupted saved value is logged and the default kept; the panel still opens |
 | `test_20_qgis_messages_keep_their_level_in_the_logs` | QGIS messages shown in the Logs tab keep their level (info stays info) |
+| `test_21_send_becomes_stop_and_stops_the_request` | while a request runs, Send reads *Stop*; pressing it stops the request before its algorithm runs, says so in the chat, and Send comes back |
+| `test_22_ollama_context_size_is_saved` | *Save settings* keeps the Ollama context size |
+| `test_23_ollama_context_size_reaches_the_model_within_its_limit` | the context size is passed to Ollama, but never more than the model supports |
+| `test_24_layer_from_an_earlier_request_is_really_reprojected` | a layer GeoAgent loaded in one request, buffered by 500 m in the next, is a real 500 m buffer (about 10.6 km² for a 9.85 km line). Before the fix, its reprojection to UTM kept the degree coordinates, giving a circle around a tiny line |
 | `test_99_unload_twice_is_safe` | unloading the plugin twice doesn't fail |
 | `UILogHandlerTest.test_deleted_logs_tab_is_dropped_not_crashed_on` | after the Logs tab is deleted (plugin unloaded), logging carries on without errors |
 
@@ -202,7 +317,7 @@ class DissolveTest(unittest.TestCase):
 
 Guidelines:
 
-- Keep tests offline: script the LLM; never call a real provider.
+- Keep tests offline: script the LLM; never call a real provider. Script web replies too (patch `fetch_json`/`fetch` in `tools/web_data.py`); a test that must reach a real service goes under `@unittest.skipUnless(NETWORK, ...)` as in `test_data_tools.py`.
 - Write any files to a `tempfile.mkdtemp()` folder and remove it afterwards.
 - Name test files `test_*.py` so discovery finds them.
 - Code that opens a modal dialog (`QMessageBox`, `exec()`) blocks headless runs: stub it, as `test_plugin.py` does with `showMessage`.

@@ -38,6 +38,9 @@ class WorkflowState(TypedDict, total=False):
     current_task_is_processing: bool
     error_message: Optional[str]
     error_analysis: Optional[Dict[str, Any]]
+    # "<layer id>|<EPSG>" -> id of that layer reprojected for metric
+    # distances in this request (reused by later tasks)
+    reprojected: Dict[str, str]
 
 
 class GeoTaskState(TypedDict, total=False):
@@ -66,6 +69,20 @@ class GeoTaskState(TypedDict, total=False):
     retry_same_algorithm: bool
     retry_count: int
     success: bool
+    # user-facing notes, e.g. a column used in place of the one named
+    notes: List[str]
+    # question for the user when the LLM can't tell what they meant
+    clarification: Optional[str]
+    # stop without retrying (clarification needed)
+    no_retry: bool
+    # unit of the distance values the LLM gave ("meters" unless degrees)
+    distance_unit: str
+    # reprojections done so distances are in meters (see WorkflowState)
+    reprojected: Dict[str, str]
+    # those reprojections as steps, for model export
+    pre_steps: List[Dict[str, Any]]
+    # plain outputs of the algorithm (statistics, counts, ...)
+    values: Dict[str, Any]
 
 
 __all__ = [

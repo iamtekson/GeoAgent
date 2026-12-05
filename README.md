@@ -12,7 +12,8 @@ GeoAgent is a QGIS plugin for geospatial analysis in plain language. Ask it to l
 
 ## Features
 
-- **Explore and manage data** (General mode) — add layers from files or URLs, list layers and columns, select features by attribute or geometry, create and save projects.
+- **Explore and manage data** (General mode) — add layers from files or URLs, list layers and columns, select features by attribute or geometry, read raster values, save layers and projects.
+- **Get data from the web** — basemaps, WMS/WMTS/WFS/OGC API services, satellite imagery and elevation from STAC catalogs (Sentinel-2, Landsat, Copernicus DEM), administrative boundaries.
 - **Geoprocessing in plain language** (Processing mode) — any algorithm in the Processing Toolbox (native, GDAL, GRASS, ...), alone or as a multi-step chain where each result feeds the next.
 - **Turn a run into a QGIS model** — open it in the Model Designer, or save it as a `.model3` file to re-run on other data.
 - **Your choice of LLM** — Ollama (local and free), OpenAI, Google Gemini, or Anthropic Claude.

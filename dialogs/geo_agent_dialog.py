@@ -27,7 +27,7 @@ from qgis.PyQt import QtWidgets
 from qgis.PyQt.QtCore import QSize, QSettings
 
 from ..logger.logger import UILogHandler, get_logger
-from ..config.settings import MAX_LOG_LINES, SUPPORTED_MODELS
+from ..config.settings import DEFAULT_OLLAMA_NUM_CTX, MAX_LOG_LINES, SUPPORTED_MODELS
 
 _logger = get_logger("ui")
 
@@ -100,6 +100,8 @@ class GeoAgentDialog(QtWidgets.QDockWidget, FORM_CLASS):
             self.ollama_model_name.setText("llama3.2:3b")
         if hasattr(self, "ollama_base_url"):
             self.ollama_base_url.setText("http://localhost:11434")
+        if hasattr(self, "ollama_num_ctx"):
+            self.ollama_num_ctx.setValue(DEFAULT_OLLAMA_NUM_CTX)
         # Getting-started text in the chat
         if hasattr(self, "llm_response"):
             self.llm_response.setPlainText(
@@ -125,6 +127,7 @@ class GeoAgentDialog(QtWidgets.QDockWidget, FORM_CLASS):
             "info_api_key",
             "info_ollama_base_url",
             "info_ollama_model_name",
+            "info_ollama_num_ctx",
             "info_after_run",
         ):
             btn = getattr(self, btn_name, None)
@@ -281,6 +284,10 @@ class GeoAgentDialog(QtWidgets.QDockWidget, FORM_CLASS):
             if ollama_model_name and hasattr(self, "ollama_model_name"):
                 self.ollama_model_name.setText(ollama_model_name)
 
+            ollama_num_ctx = settings.value(f"{SETTINGS_PREFIX}ollama_num_ctx", None)
+            if ollama_num_ctx is not None and hasattr(self, "ollama_num_ctx"):
+                self.ollama_num_ctx.setValue(int(ollama_num_ctx))
+
             after_run = settings.value(f"{SETTINGS_PREFIX}after_run_action", "", type=str)
             if after_run in AFTER_RUN_ACTIONS and hasattr(self, "after_run_action"):
                 self.after_run_action.setCurrentIndex(AFTER_RUN_ACTIONS.index(after_run))
@@ -323,6 +330,10 @@ class GeoAgentDialog(QtWidgets.QDockWidget, FORM_CLASS):
                 settings.setValue(
                     f"{SETTINGS_PREFIX}ollama_model_name",
                     self.ollama_model_name.text().strip(),
+                )
+            if hasattr(self, "ollama_num_ctx"):
+                settings.setValue(
+                    f"{SETTINGS_PREFIX}ollama_num_ctx", self.ollama_num_ctx.value()
                 )
             settings.setValue(
                 f"{SETTINGS_PREFIX}after_run_action", self.get_after_run_action()

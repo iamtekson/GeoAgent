@@ -53,6 +53,9 @@ def collect_steps(task_results: Optional[Dict[Any, Dict[str, Any]]]) -> List[Dic
     for task_id, result in sorted((task_results or {}).items(), key=order):
         step = (result or {}).get("step")
         if result.get("success") and step and step.get("algorithm"):
+            # Reprojections done so distances are in meters come first
+            for pre_step in result.get("pre_steps") or []:
+                steps.append({"task_id": task_id, **pre_step})
             steps.append({"task_id": task_id, "operation": result.get("operation", ""), **step})
     return steps
 

@@ -15,7 +15,7 @@ The links keep working for every run in the conversation, not just the latest. T
 
 ## What's in the model
 
-- **One step per algorithm that ran**, labelled with its task ("1. Buffer the rivers by 500 m") and using the parameter values that worked.
+- **One step per algorithm that ran**, labelled with its task ("1. Buffer the rivers by 500 m") and using the parameter values that worked. A reprojection GeoAgent added so a distance is in meters ([layers in degrees](processing-mode.md#distances-and-coordinate-systems)) is a step too.
 - **Connections between steps**: where a task used an earlier task's output, the model passes that output along.
 - **Your layers become model inputs.** They default to the layers you used, so the model runs as-is in the same project and asks for other layers elsewhere.
 - **Final results become model outputs.** Intermediate results stay temporary.

@@ -51,6 +51,13 @@ if "geo_agent" not in sys.modules:
     sys.modules["geo_agent"] = _module
     _spec.loader.exec_module(_module)
 
+# As in the plugin: code that touches the project runs through the main-thread
+# runner (tests that need it unset, or their own, swap it and restore it)
+from geo_agent.utils.canvas_refresh import MainThreadRunner, set_main_runner  # noqa: E402
+
+MAIN_RUNNER = MainThreadRunner()
+set_main_runner(MAIN_RUNNER)
+
 DATA_DIR = tempfile.mkdtemp(prefix="geoagent-test-data-")
 _DEMO = os.path.join(PLUGIN_DIR, "paper", "demo_dataset")
 for _path in glob.glob(os.path.join(_DEMO, "shp", "rivers.*")) + [
@@ -69,6 +76,29 @@ def reset_project():
     dem = QgsRasterLayer(DEM_PATH, "DEM")
     project.addMapLayers([rivers, dem])
     return rivers, dem
+
+
+def memory_layer(uri, name, rows):
+    """A memory layer added to the project.
+
+    *uri* is a memory-provider definition such as
+    "Point?crs=EPSG:3857&field=name:string"; *rows* are (attributes, WKT)
+    pairs, one feature each (WKT may be None).
+    """
+    from qgis.core import QgsFeature, QgsGeometry
+
+    layer = QgsVectorLayer(uri, name, "memory")
+    features = []
+    for attributes, wkt in rows:
+        feature = QgsFeature(layer.fields())
+        feature.setAttributes(list(attributes))
+        if wkt:
+            feature.setGeometry(QgsGeometry.fromWkt(wkt))
+        features.append(feature)
+    layer.dataProvider().addFeatures(features)
+    layer.updateExtents()
+    QgsProject.instance().addMapLayer(layer)
+    return layer
 
 
 @atexit.register
